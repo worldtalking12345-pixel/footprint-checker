@@ -1,3 +1,4 @@
+const folderInput = document.getElementById("folderInput");
 const chooseFolderButton = document.getElementById("chooseFolder");
 const clearButton = document.getElementById("clearSelection");
 const statusBox = document.getElementById("status");
@@ -24,29 +25,28 @@ function normalizePath(path) {
   return path.replaceAll("\\", "/").replace(/^\/+/, "");
 }
 
-// A dimension key is derived from the path immediately preceding the region/poi directory.
 function identifyDimension(path, kind) {
-  const marker = `/${kind}/`;
-  const normalized = `/${normalizePath(path)}`;
-  const index = normalized.lastIndexOf(marker);
-  if (index < 0) return null;
+  const segments = normalizePath(path).split("/");
+  const kindIndex = segments.lastIndexOf(kind);
+  if (kindIndex < 0) return null;
 
-  const before = normalized.slice(1, index);
-  if (!before) return { key: "overworld", label: "オーバーワールド" };
+  // webkitRelativePath includes the selected world folder as its first segment.
+  const before = segments.slice(1, kindIndex);
+  if (before.length === 0) {
+    return { key: "overworld", label: "オーバーワールド" };
+  }
 
-  const parts = before.split("/");
-  if (parts.length === 1 && parts[0] === "DIM-1") {
+  if (before.length === 1 && before[0] === "DIM-1") {
     return { key: "the_nether", label: "ネザー（旧形式 DIM-1）" };
   }
-  if (parts.length === 1 && parts[0] === "DIM1") {
+  if (before.length === 1 && before[0] === "DIM1") {
     return { key: "the_end", label: "エンド（旧形式 DIM1）" };
   }
 
-  // Current namespaced dimension layout: dimensions/<namespace>/<dimension>/region|poi
-  const dimIndex = parts.lastIndexOf("dimensions");
-  if (dimIndex >= 0 && parts.length >= dimIndex + 3) {
-    const namespace = parts[dimIndex + 1];
-    const dimension = parts[dimIndex + 2];
+  const dimIndex = before.lastIndexOf("dimensions");
+  if (dimIndex >= 0 && before.length >= dimIndex + 3) {
+    const namespace = before[dimIndex + 1];
+    const dimension = before[dimIndex + 2];
     const key = `${namespace}:${dimension}`;
     const known = {
       "minecraft:overworld": "オーバーワールド",
@@ -56,11 +56,11 @@ function identifyDimension(path, kind) {
     return { key, label: known[key] || `${namespace}：${dimension}` };
   }
 
-  return { key: before, label: before };
+  return { key: before.join("/"), label: before.join("/") };
 }
 
-function classifyFile(relativePath) {
-  const path = normalizePath(relativePath);
+function classifyFile(file) {
+  const path = normalizePath(file.webkitRelativePath || file.name);
   const segments = path.split("/");
   const fileName = segments.at(-1);
   if (!fileName || !fileName.toLowerCase().endsWith(".mca")) return null;
@@ -70,53 +70,23 @@ function classifyFile(relativePath) {
       const dim = identifyDimension(path, kind);
       if (!dim) continue;
       return {
-        path,
-        name: fileName,
-        kind,
+        path, name: fileName, kind,
         dimensionKey: dim.key,
-        dimensionLabel: dim.label
+        dimensionLabel: dim.label,
+        size: file.size,
+        lastModified: file.lastModified,
+        file
       };
     }
   }
   return null;
 }
 
-async function walkDirectory(handle, prefix = "") {
-  const results = [];
-  for await (const [name, entry] of handle.entries()) {
-    const relative = prefix ? `${prefix}/${name}` : name;
-    if (entry.kind === "directory") {
-      results.push(...await walkDirectory(entry, relative));
-    } else if (entry.kind === "file") {
-      const record = classifyFile(relative);
-      if (record) {
-        const file = await entry.getFile();
-        results.push({ ...record, size: file.size, lastModified: file.lastModified, file });
-      }
-    }
-  }
-  return results;
-}
-
-async function readFallbackInput(fileList) {
-  const results = [];
-  for (const file of fileList) {
-    const relative = file.webkitRelativePath || file.name;
-    const record = classifyFile(relative);
-    if (record) {
-      results.push({ ...record, size: file.size, lastModified: file.lastModified, file });
-    }
-  }
-  return results;
-}
-
 function renderResults(files) {
   const dimensions = new Map();
   for (const file of files) {
     if (!dimensions.has(file.dimensionKey)) {
-      dimensions.set(file.dimensionKey, {
-        label: file.dimensionLabel, region: 0, poi: 0
-      });
+      dimensions.set(file.dimensionKey, { label: file.dimensionLabel, region: 0, poi: 0 });
     }
     dimensions.get(file.dimensionKey)[file.kind]++;
   }
@@ -136,7 +106,7 @@ function renderResults(files) {
     empty.textContent = "region / poi フォルダ内に .mca ファイルが見つかりませんでした。ワールドフォルダそのものを選択したか確認してください。";
     dimensionList.append(empty);
   } else {
-    for (const [key, dim] of dimensions) {
+    for (const dim of dimensions.values()) {
       const card = document.createElement("div");
       card.className = "dimension-card";
       const title = document.createElement("div");
@@ -176,13 +146,7 @@ function updateFileTable() {
   tbody.replaceChildren();
   for (const file of filtered) {
     const row = document.createElement("tr");
-    const values = [
-      file.dimensionLabel,
-      file.kind,
-      file.name,
-      formatBytes(file.size)
-    ];
-    values.forEach((value, index) => {
+    [file.dimensionLabel, file.kind, file.name, formatBytes(file.size)].forEach((value, index) => {
       const cell = document.createElement("td");
       cell.textContent = value;
       if (index === 2) cell.className = "filename";
@@ -195,60 +159,36 @@ function updateFileTable() {
     `${filtered.length.toLocaleString("ja-JP")} / ${discoveredFiles.length.toLocaleString("ja-JP")} ファイルを表示中`;
 }
 
-async function chooseWorldFolder() {
-  try {
-    setStatus("フォルダを確認しています…");
-    let files = [];
-
-    if ("showDirectoryPicker" in window) {
-      const directory = await window.showDirectoryPicker({ mode: "read" });
-      selectedWorldName = directory.name || "選択したワールド";
-      files = await walkDirectory(directory);
-    } else {
-      const input = document.createElement("input");
-      input.type = "file";
-      input.webkitdirectory = true;
-      input.directory = true;
-      input.multiple = true;
-      input.addEventListener("change", async () => {
-        if (!input.files.length) {
-          setStatus("フォルダが選択されませんでした。");
-          return;
-        }
-        const firstPath = input.files[0].webkitRelativePath || "";
-        selectedWorldName = firstPath.split("/")[0] || "選択したワールド";
-        setStatus("ファイル一覧を確認しています…");
-        discoveredFiles = await readFallbackInput(input.files);
-        renderResults(discoveredFiles);
-        setStatus(`フォルダを読み込みました。region：${discoveredFiles.filter(f => f.kind === "region").length} 件、poi：${discoveredFiles.filter(f => f.kind === "poi").length} 件。`, "success");
-      }, { once: true });
-      input.click();
-      return;
-    }
-
-    discoveredFiles = files;
-    renderResults(discoveredFiles);
-    setStatus(`フォルダを読み込みました。region：${files.filter(f => f.kind === "region").length} 件、poi：${files.filter(f => f.kind === "poi").length} 件。`, "success");
-  } catch (error) {
-    if (error.name === "AbortError") {
-      setStatus("フォルダ選択をキャンセルしました。");
-      return;
-    }
-    console.error(error);
-    setStatus(`読み込み中にエラーが発生しました：${error.message || error}`, "error");
+function handleFolderSelection() {
+  const selected = Array.from(folderInput.files || []);
+  if (selected.length === 0) {
+    setStatus("フォルダが選択されませんでした。");
+    return;
   }
+
+  selectedWorldName = (selected[0].webkitRelativePath || "").split("/")[0] || "選択したワールド";
+  setStatus("選択したフォルダ内のファイルを確認しています…");
+
+  discoveredFiles = selected.map(classifyFile).filter(Boolean);
+  renderResults(discoveredFiles);
+
+  const regionCount = discoveredFiles.filter(f => f.kind === "region").length;
+  const poiCount = discoveredFiles.filter(f => f.kind === "poi").length;
+  setStatus(`フォルダを読み込みました。region：${regionCount} 件、poi：${poiCount} 件。`, "success");
 }
 
 function clearSelection() {
   discoveredFiles = [];
   selectedWorldName = "選択したワールド";
+  folderInput.value = "";
   summaryPanel.classList.add("hidden");
   filesPanel.classList.add("hidden");
   clearButton.disabled = true;
   setStatus("選択を解除しました。");
 }
 
-chooseFolderButton.addEventListener("click", chooseWorldFolder);
+chooseFolderButton.addEventListener("click", () => folderInput.click());
+folderInput.addEventListener("change", handleFolderSelection);
 clearButton.addEventListener("click", clearSelection);
 fileFilter.addEventListener("change", updateFileTable);
 nameFilter.addEventListener("input", updateFileTable);

@@ -14,30 +14,23 @@
       <h1>足跡チェッカー</h1>
       <p>ワールドデータを読み込んで、チャンクの読み込み状況を確認できます。</p>
     </header>
-
     <section class="panel">
       <div class="panel-heading">
-        <div>
-          <h2>ワールドデータ</h2>
-          <p class="muted">PC内のワールドフォルダを選択してください。</p>
-        </div>
+        <div><h2>ワールドデータ</h2><p class="muted">PC内のワールドフォルダを選択してください。</p></div>
         <span class="step">STEP 1</span>
       </div>
       <div class="actions">
         <button id="chooseFolder" class="primary" type="button">ワールドフォルダを選択</button>
         <button id="clearSelection" class="secondary" type="button" disabled>選択解除</button>
+        <input id="folderInput" type="file" webkitdirectory directory multiple hidden>
       </div>
       <p class="privacy"><span class="lock">🔒</span> ワールドデータはブラウザ内で処理され、サーバーには送信されません。</p>
       <div id="status" class="status" role="status" aria-live="polite">まだワールドが選択されていません。</div>
     </section>
-
     <section id="summaryPanel" class="panel hidden">
       <div class="panel-heading">
-        <div>
-          <h2>読み込み結果</h2>
-          <p id="worldLabel" class="muted"></p>
-        </div>
-        <span id="resultBadge" class="result-badge">読み込み済み</span>
+        <div><h2>読み込み結果</h2><p id="worldLabel" class="muted"></p></div>
+        <span class="result-badge">読み込み済み</span>
       </div>
       <div class="stats">
         <div class="stat"><span>regionファイル</span><strong id="regionCount">0</strong></div>
@@ -46,36 +39,21 @@
       </div>
       <div id="dimensionList" class="dimension-list"></div>
     </section>
-
     <section id="filesPanel" class="panel hidden">
       <div class="panel-heading">
-        <div>
-          <h2>検出したファイル</h2>
-          <p class="muted">次の段階で、ここに表示されたファイルを解析します。</p>
-        </div>
+        <div><h2>検出したファイル</h2><p class="muted">次の段階で、ここに表示されたファイルを解析します。</p></div>
       </div>
       <div class="filter-row">
         <label for="fileFilter">表示対象</label>
-        <select id="fileFilter">
-          <option value="all">すべて</option>
-          <option value="region">regionのみ</option>
-          <option value="poi">poiのみ</option>
-        </select>
+        <select id="fileFilter"><option value="all">すべて</option><option value="region">regionのみ</option><option value="poi">poiのみ</option></select>
         <input id="nameFilter" type="search" placeholder="ファイル名で検索">
       </div>
       <div class="table-wrap">
-        <table>
-          <thead><tr><th>ディメンション</th><th>種類</th><th>ファイル名</th><th>サイズ</th></tr></thead>
-          <tbody id="fileTable"></tbody>
-        </table>
+        <table><thead><tr><th>ディメンション</th><th>種類</th><th>ファイル名</th><th>サイズ</th></tr></thead><tbody id="fileTable"></tbody></table>
       </div>
       <p id="fileShown" class="muted small"></p>
     </section>
-
-    <footer>
-      <p>足跡チェッカー · 開発版</p>
-      <p class="small muted">現在はフォルダ構成の確認まで対応しています。</p>
-    </footer>
+    <footer><p>足跡チェッカー · 開発版</p><p class="small muted">現在はフォルダ構成の確認まで対応しています。</p></footer>
   </main>
   <script src="app.js"></script>
 </body>
