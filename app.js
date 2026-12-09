@@ -4,12 +4,16 @@ const clearButton = document.getElementById("clearSelection");
 const statusBox = document.getElementById("status");
 const summaryPanel = document.getElementById("summaryPanel");
 const filesPanel = document.getElementById("filesPanel");
+const analysisPanel = document.getElementById("analysisPanel");
 const fileFilter = document.getElementById("fileFilter");
 const nameFilter = document.getElementById("nameFilter");
+const analyzeButton = document.getElementById("analyzeButton");
 
 let discoveredFiles = [];
 let selectedWorldName = "選択したワールド";
 let currentZip = null;
+let isAnalyzing = false;
+let lastAnalysis = null;
 
 function setStatus(message, type = "") {
   statusBox.textContent = message;
@@ -27,8 +31,6 @@ function identifyDimension(path, kind) {
   const kindIndex = segments.lastIndexOf(kind);
   if (kindIndex < 0) return null;
   const before = segments.slice(0, kindIndex);
-
-  // ZIP内の先頭にワールド名などのルートフォルダがある場合は取り除く。
   let relative = before;
   const dimensionsIndex = before.lastIndexOf("dimensions");
   if (dimensionsIndex >= 0) relative = before.slice(dimensionsIndex);
@@ -55,9 +57,14 @@ function classifyEntry(entry) {
     if (segments.includes(kind)) {
       const dim = identifyDimension(path, kind);
       if (!dim) continue;
-      return { path, name: fileName, kind, dimensionKey: dim.key,
-        dimensionLabel: dim.label, size: entry._data && entry._data.uncompressedSize || 0,
-        compressedSize: entry._data && entry._data.compressedSize || 0, entry };
+      const match = fileName.match(/^r\.(-?\d+)\.(-?\d+)\.mca$/i);
+      return {
+        path, name: fileName, kind, dimensionKey: dim.key,
+        dimensionLabel: dim.label, size: entry._data?.uncompressedSize || 0,
+        compressedSize: entry._data?.compressedSize || 0, entry,
+        regionX: match ? Number(match[1]) : null,
+        regionZ: match ? Number(match[2]) : null
+      };
     }
   }
   return null;
@@ -89,7 +96,12 @@ function renderResults(files) {
       counts.append(region,poi);card.append(title,counts);dimensionList.append(card);
     }
   }
-  summaryPanel.classList.remove("hidden");filesPanel.classList.remove("hidden");clearButton.disabled=false;updateFileTable();
+  summaryPanel.classList.remove("hidden");
+  filesPanel.classList.remove("hidden");
+  analysisPanel.classList.remove("hidden");
+  clearButton.disabled=false;
+  analyzeButton.disabled = files.filter(f=>f.kind==="region").length === 0;
+  updateFileTable();
 }
 function updateFileTable() {
   const kind=fileFilter.value,query=nameFilter.value.trim().toLowerCase();
@@ -97,6 +109,280 @@ function updateFileTable() {
   const tbody=document.getElementById("fileTable");tbody.replaceChildren();
   for(const file of filtered){const row=document.createElement("tr");[file.dimensionLabel,file.kind,file.name,formatBytes(file.size)].forEach((value,index)=>{const cell=document.createElement("td");cell.textContent=value;if(index===2)cell.className="filename";row.append(cell);});row.title=file.path;tbody.append(row);}
   document.getElementById("fileShown").textContent=`${filtered.length.toLocaleString("ja-JP")} / ${discoveredFiles.length.toLocaleString("ja-JP")} ファイルを表示中`;
+}
+
+function readI32(view, offset) {
+  if (offset < 0 || offset + 4 > view.byteLength) throw new Error("NBTデータが途中で終わっています");
+  return view.getInt32(offset, false);
+}
+function readU16(view, offset) {
+  if (offset < 0 || offset + 2 > view.byteLength) throw new Error("NBTデータが途中で終わっています");
+  return view.getUint16(offset, false);
+}
+function skipBytes(view, offset, count) {
+  if (!Number.isSafeInteger(count) || count < 0 || offset + count > view.byteLength) throw new Error("NBTの長さ情報が不正です");
+  return offset + count;
+}
+function skipNbtPayload(type, view, offset, depth = 0) {
+  if (depth > 64) throw new Error("NBTの入れ子が深すぎます");
+  switch (type) {
+    case 1: return skipBytes(view, offset, 1);
+    case 2: return skipBytes(view, offset, 2);
+    case 3: case 5: return skipBytes(view, offset, 4);
+    case 4: case 6: return skipBytes(view, offset, 8);
+    case 7: {
+      const length = readI32(view, offset);
+      if (length < 0) throw new Error("NBT ByteArrayの長さが不正です");
+      return skipBytes(view, offset + 4, length);
+    }
+    case 8: {
+      const length = readU16(view, offset);
+      return skipBytes(view, offset + 2, length);
+    }
+    case 9: {
+      if (offset + 5 > view.byteLength) throw new Error("NBT Listが途中で終わっています");
+      const childType = view.getUint8(offset);
+      const length = readI32(view, offset + 1);
+      if (length < 0 || length > 2000000) throw new Error("NBT Listの要素数が不正です");
+      let cursor = offset + 5;
+      for (let i = 0; i < length; i++) cursor = skipNbtPayload(childType, view, cursor, depth + 1);
+      return cursor;
+    }
+    case 10: {
+      let cursor = offset;
+      let count = 0;
+      while (true) {
+        if (cursor >= view.byteLength) throw new Error("NBT Compoundが閉じられていません");
+        const childType = view.getUint8(cursor++);
+        if (childType === 0) return cursor;
+        const nameLength = readU16(view, cursor);
+        cursor = skipBytes(view, cursor + 2, nameLength);
+        cursor = skipNbtPayload(childType, view, cursor, depth + 1);
+        if (++count > 100000) throw new Error("NBT Compoundの要素数が多すぎます");
+      }
+    }
+    case 11: case 12: {
+      const length = readI32(view, offset);
+      const width = type === 11 ? 4 : 8;
+      if (length < 0 || length > 20000000) throw new Error("NBT配列の長さが不正です");
+      return skipBytes(view, offset + 4, length * width);
+    }
+    default: throw new Error(`未対応のNBTタグ型です: ${type}`);
+  }
+}
+function readNbtString(view, offset) {
+  const length = readU16(view, offset);
+  const start = offset + 2;
+  const end = skipBytes(view, start, length);
+  return { value: new TextDecoder("utf-8").decode(new Uint8Array(view.buffer, view.byteOffset + start, length)), next: end };
+}
+function readChunkNbtInfo(buffer) {
+  const view = new DataView(buffer);
+  if (view.byteLength < 4 || view.getUint8(0) !== 10) throw new Error("NBTルートがCompoundではありません");
+  let cursor = readU16(view, 1) + 3; // root compound name
+  cursor = skipBytes(view, 3, readU16(view, 1));
+  let status = null, dataVersion = null, xPos = null, zPos = null;
+  let tagCount = 0;
+  while (cursor < view.byteLength) {
+    const type = view.getUint8(cursor++);
+    if (type === 0) break;
+    const named = readNbtString(view, cursor);
+    const name = named.value;
+    cursor = named.next;
+    if (type === 8 && (name === "Status" || name === "status")) {
+      const value = readNbtString(view, cursor);
+      status = value.value;
+      cursor = value.next;
+    } else if (type === 3 && name === "DataVersion") {
+      dataVersion = readI32(view, cursor);
+      cursor += 4;
+    } else if (type === 3 && name === "xPos") {
+      xPos = readI32(view, cursor);
+      cursor += 4;
+    } else if (type === 3 && name === "zPos") {
+      zPos = readI32(view, cursor);
+      cursor += 4;
+    } else {
+      cursor = skipNbtPayload(type, view, cursor);
+    }
+    if (++tagCount > 100000) throw new Error("NBTタグ数が多すぎます");
+  }
+  return {status, dataVersion, xPos, zPos};
+}
+
+async function decompressChunk(bytes, compression) {
+  if (compression === 3) return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+  const format = compression === 2 ? "deflate" : compression === 1 ? "gzip" : null;
+  if (!format) throw new UnsupportedCompressionError(compression);
+  if (typeof DecompressionStream === "undefined") throw new Error("このブラウザは圧縮データの展開機能に対応していません");
+  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream(format));
+  return await new Response(stream).arrayBuffer();
+}
+class UnsupportedCompressionError extends Error {
+  constructor(code) { super(`圧縮方式 ${code} は現在未対応です`); this.code = code; }
+}
+function getMcaEntries(view) {
+  const entries = [];
+  for (let index = 0; index < 1024; index++) {
+    const location = view.getUint32(index * 4, false);
+    const sectorOffset = location >>> 8;
+    const sectorCount = location & 0xff;
+    if (sectorOffset === 0 && sectorCount === 0) continue;
+    entries.push({index, sectorOffset, sectorCount, localX:index % 32, localZ:Math.floor(index / 32)});
+  }
+  return entries;
+}
+function addCount(map, key, amount = 1) { map.set(key, (map.get(key) || 0) + amount); }
+function yieldToBrowser() { return new Promise(resolve => setTimeout(resolve, 0)); }
+
+async function parseRegionFile(file) {
+  const arrayBuffer = await file.entry.async("arraybuffer");
+  const view = new DataView(arrayBuffer);
+  const result = {
+    path:file.path, name:file.name, dimensionLabel:file.dimensionLabel,
+    chunkCount:0, fullCount:0, incompleteCount:0, unknownCount:0,
+    errorCount:0, unsupportedCount:0, statuses:new Map(), dataVersions:new Map()
+  };
+  if (view.byteLength < 8192) {
+    result.errorCount++;
+    result.fileError = "ファイルがヘッダーより小さい";
+    return result;
+  }
+  const entries = getMcaEntries(view);
+  const regionX = file.regionX, regionZ = file.regionZ;
+  if (regionX === null || regionZ === null) {
+    result.errorCount += entries.length || 1;
+    result.fileError = "ファイル名が r.X.Z.mca 形式ではない";
+    return result;
+  }
+  const dir = file.path.slice(0, file.path.lastIndexOf("/") + 1);
+  for (const slot of entries) {
+    result.chunkCount++;
+    try {
+      const {sectorOffset, sectorCount, localX, localZ} = slot;
+      if (sectorOffset < 2 || sectorCount < 1) throw new Error("ヘッダー領域または無効なセクターを参照しています");
+      const position = sectorOffset * 4096;
+      if (position + 5 > view.byteLength) throw new Error("チャンク位置がファイル範囲外です");
+      const length = view.getUint32(position, false);
+      if (length < 1 || length + 4 > sectorCount * 4096 || position + 4 + length > view.byteLength) {
+        throw new Error("チャンクデータの長さが不正です");
+      }
+      const compressionByte = view.getUint8(position + 4);
+      const external = (compressionByte & 0x80) !== 0;
+      const compression = compressionByte & 0x7f;
+      let compressed;
+      if (external) {
+        const chunkX = regionX * 32 + localX;
+        const chunkZ = regionZ * 32 + localZ;
+        const externalPath = `${dir}c.${chunkX}.${chunkZ}.mcc`;
+        const externalEntry = currentZip.file(externalPath);
+        if (!externalEntry) throw new Error(`外部チャンクファイルがありません: ${externalPath}`);
+        compressed = new Uint8Array(await externalEntry.async("arraybuffer"));
+      } else {
+        compressed = new Uint8Array(arrayBuffer, position + 5, length - 1);
+      }
+      const nbtBuffer = await decompressChunk(compressed, compression);
+      const info = readChunkNbtInfo(nbtBuffer);
+      if (info.dataVersion !== null) addCount(result.dataVersions, String(info.dataVersion));
+      if (info.status === null || info.status === "") {
+        result.unknownCount++;
+        addCount(result.statuses, "(Statusなし)");
+      } else {
+        addCount(result.statuses, info.status);
+        if (info.status === "minecraft:full" || info.status === "full") result.fullCount++;
+        else result.incompleteCount++;
+      }
+    } catch (error) {
+      if (error instanceof UnsupportedCompressionError) result.unsupportedCount++;
+      else result.errorCount++;
+    }
+  }
+  return result;
+}
+
+function renderAnalysis(results) {
+  const totals = {chunks:0,full:0,incomplete:0,unknown:0,errors:0,unsupported:0};
+  const statuses = new Map();
+  const versions = new Map();
+  for (const file of results) {
+    totals.chunks += file.chunkCount;
+    totals.full += file.fullCount;
+    totals.incomplete += file.incompleteCount;
+    totals.unknown += file.unknownCount;
+    totals.errors += file.errorCount;
+    totals.unsupported += file.unsupportedCount;
+    for (const [key,value] of file.statuses) addCount(statuses,key,value);
+    for (const [key,value] of file.dataVersions) addCount(versions,key,value);
+  }
+  document.getElementById("chunkTotal").textContent = totals.chunks.toLocaleString("ja-JP");
+  document.getElementById("chunkFull").textContent = totals.full.toLocaleString("ja-JP");
+  document.getElementById("chunkIncomplete").textContent = totals.incomplete.toLocaleString("ja-JP");
+  document.getElementById("chunkUnknown").textContent = totals.unknown.toLocaleString("ja-JP");
+  document.getElementById("chunkErrors").textContent = totals.errors.toLocaleString("ja-JP");
+  document.getElementById("chunkUnsupported").textContent = totals.unsupported.toLocaleString("ja-JP");
+
+  const statusBody = document.getElementById("statusTable");
+  statusBody.replaceChildren();
+  for (const [status,count] of [...statuses.entries()].sort((a,b)=>b[1]-a[1])) {
+    const row=document.createElement("tr");
+    const judgment = status === "minecraft:full" || status === "full" ? "生成完了" : status === "(Statusなし)" ? "判定不可" : "生成途中";
+    [status,count.toLocaleString("ja-JP"),judgment].forEach(v=>{const cell=document.createElement("td");cell.textContent=v;row.append(cell);});
+    statusBody.append(row);
+  }
+  const regionBody=document.getElementById("regionAnalysisTable");
+  regionBody.replaceChildren();
+  for (const file of results) {
+    const row=document.createElement("tr");
+    const values=[file.dimensionLabel,file.name,file.chunkCount,file.fullCount,file.incompleteCount,file.unknownCount,file.errorCount+file.unsupportedCount];
+    values.forEach((v,i)=>{const cell=document.createElement("td");cell.textContent=String(v);if(i===1)cell.className="filename";row.append(cell);});
+    if(file.fileError) row.title=file.fileError;
+    regionBody.append(row);
+  }
+  const versionText = [...versions.entries()].map(([v,n])=>`${v}（${n}チャンク）`).join("、") || "取得できませんでした";
+  document.getElementById("analysisNote").textContent =
+    `取得したDataVersion：${versionText}。生成完了はStatusが minecraft:full のものです。POIファイルのNBT解析は次の段階で行います。`;
+  document.getElementById("analysisSummary").classList.remove("hidden");
+  lastAnalysis = results;
+}
+
+async function startAnalysis() {
+  if (!currentZip || isAnalyzing) return;
+  const regionFiles = discoveredFiles.filter(file=>file.kind==="region");
+  if (!regionFiles.length) { setStatus("解析できるregionファイルがありません。","error"); return; }
+  isAnalyzing = true;
+  analyzeButton.disabled = true;
+  chooseZipButton.disabled = true;
+  clearButton.disabled = true;
+  document.getElementById("analysisProgressWrap").classList.remove("hidden");
+  document.getElementById("analysisSummary").classList.add("hidden");
+  const progress = document.getElementById("analysisProgress");
+  const progressLabel = document.getElementById("progressLabel");
+  const progressPercent = document.getElementById("progressPercent");
+  const results = [];
+  try {
+    for (let i=0;i<regionFiles.length;i++) {
+      const file = regionFiles[i];
+      progressLabel.textContent = `解析中：${file.dimensionLabel} / ${file.name} (${i+1}/${regionFiles.length})`;
+      const result = await parseRegionFile(file);
+      results.push(result);
+      const percent = Math.round(((i+1)/regionFiles.length)*100);
+      progress.value = percent;
+      progressPercent.textContent = `${percent}%`;
+      await yieldToBrowser();
+    }
+    renderAnalysis(results);
+    const totals = results.reduce((a,r)=>({chunks:a.chunks+r.chunkCount,full:a.full+r.fullCount,errors:a.errors+r.errorCount+r.unsupportedCount}),{chunks:0,full:0,errors:0});
+    setStatus(`チャンク解析が完了しました。格納チャンク ${totals.chunks.toLocaleString("ja-JP")} 件、生成完了 ${totals.full.toLocaleString("ja-JP")} 件。${totals.errors ? `確認が必要なチャンクが ${totals.errors.toLocaleString("ja-JP")} 件あります。` : ""}`,"success");
+    progressLabel.textContent = "解析完了";
+  } catch(error) {
+    console.error(error);
+    setStatus(`チャンク解析中にエラーが発生しました：${error.message || error}`,"error");
+  } finally {
+    isAnalyzing = false;
+    analyzeButton.disabled = false;
+    chooseZipButton.disabled = false;
+    clearButton.disabled = false;
+  }
 }
 
 async function handleZipSelection() {
@@ -110,11 +396,15 @@ async function handleZipSelection() {
     const entries=Object.values(currentZip.files).filter(entry=>!entry.dir);
     discoveredFiles=entries.map(classifyEntry).filter(Boolean);
     selectedWorldName=file.name.replace(/\.zip$/i,"");
+    lastAnalysis=null;
+    document.getElementById("analysisSummary").classList.add("hidden");
+    document.getElementById("analysisProgressWrap").classList.add("hidden");
+    document.getElementById("analysisProgress").value=0;
     renderResults(discoveredFiles);
     const regionCount=discoveredFiles.filter(f=>f.kind==="region").length;
     const poiCount=discoveredFiles.filter(f=>f.kind==="poi").length;
     if(!discoveredFiles.length){setStatus("ZIPファイルは開けましたが、region / poi 内の .mca ファイルが見つかりませんでした。ワールドフォルダ全体を圧縮したか確認してください。","error");}
-    else setStatus(`ZIPを読み込みました。region：${regionCount} 件、poi：${poiCount} 件。ファイルの内容はまだ展開しておらず、構成のみ確認しています。`,"success");
+    else setStatus(`ZIPを読み込みました。region：${regionCount} 件、poi：${poiCount} 件。次に「チャンク解析を開始」を押してください。`,"success");
   } catch(error) {
     console.error(error);
     discoveredFiles=[];currentZip=null;
@@ -122,12 +412,17 @@ async function handleZipSelection() {
   } finally {chooseZipButton.disabled=false;}
 }
 function clearSelection(){
-  discoveredFiles=[];currentZip=null;selectedWorldName="選択したワールド";zipInput.value="";
-  summaryPanel.classList.add("hidden");filesPanel.classList.add("hidden");clearButton.disabled=true;
+  if(isAnalyzing) return;
+  discoveredFiles=[];currentZip=null;selectedWorldName="選択したワールド";zipInput.value="";lastAnalysis=null;
+  summaryPanel.classList.add("hidden");filesPanel.classList.add("hidden");analysisPanel.classList.add("hidden");
+  document.getElementById("analysisSummary").classList.add("hidden");
+  document.getElementById("analysisProgressWrap").classList.add("hidden");
+  clearButton.disabled=true;analyzeButton.disabled=true;
   setStatus("選択を解除しました。");
 }
-chooseZipButton.addEventListener("click",()=>zipInput.click());
+chooseZipButton.addEventListener("click",()=>{if(!isAnalyzing)zipInput.click();});
 zipInput.addEventListener("change",handleZipSelection);
 clearButton.addEventListener("click",clearSelection);
 fileFilter.addEventListener("change",updateFileTable);
 nameFilter.addEventListener("input",updateFileTable);
+analyzeButton.addEventListener("click",startAnalysis);

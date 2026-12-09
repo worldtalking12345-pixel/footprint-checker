@@ -12,8 +12,9 @@
     <header class="hero">
       <div class="eyebrow">MINECRAFT JAVA EDITION</div>
       <h1>足跡チェッカー</h1>
-      <p>ワールドデータを読み込んで、チャンクの読み込み状況を確認できます。</p>
+      <p>ワールドデータを読み込んで、チャンクの生成状況を確認できます。</p>
     </header>
+
     <section class="panel">
       <div class="panel-heading">
         <div><h2>ワールドデータ</h2><p class="muted">MinecraftのワールドフォルダをZIP形式に圧縮して選択してください。</p></div>
@@ -27,7 +28,7 @@
           <li>「ZIPファイルに圧縮する」または「送る → 圧縮(zip形式)フォルダー」を選びます。</li>
           <li>作成されたZIPファイルを下のボタンから選択します。</li>
         </ol>
-        <p class="small muted">ZIPの中にはワールドフォルダそのものを入れてください。region / poi フォルダだけを個別に圧縮する必要はありません。</p>
+        <p class="small muted">ZIPにはワールドフォルダ全体を入れてください。region / poi フォルダだけを個別に圧縮する必要はありません。</p>
       </div>
       <div class="actions">
         <button id="chooseZip" class="primary" type="button">ワールドのZIPファイルを選択</button>
@@ -37,6 +38,7 @@
       <p class="privacy"><span class="lock">🔒</span> ZIPファイルはブラウザ内で処理され、サーバーには送信されません。</p>
       <div id="status" class="status" role="status" aria-live="polite">まだZIPファイルが選択されていません。</div>
     </section>
+
     <section id="summaryPanel" class="panel hidden">
       <div class="panel-heading">
         <div><h2>読み込み結果</h2><p id="worldLabel" class="muted"></p></div>
@@ -49,9 +51,44 @@
       </div>
       <div id="dimensionList" class="dimension-list"></div>
     </section>
+
+    <section id="analysisPanel" class="panel hidden">
+      <div class="panel-heading">
+        <div><h2>チャンク解析</h2><p class="muted">regionファイル内のチャンクを読み取り、NBTのStatusを調べます。</p></div>
+        <span class="step">STEP 2</span>
+      </div>
+      <p class="small muted">Minecraft Java Edition 26.2を基準に解析します。生成完了はStatusが <code>minecraft:full</code> のチャンクとして判定します。</p>
+      <div class="actions">
+        <button id="analyzeButton" class="primary" type="button">チャンク解析を開始</button>
+      </div>
+      <div id="analysisProgressWrap" class="progress-wrap hidden">
+        <div class="progress-label"><span id="progressLabel">解析準備中…</span><span id="progressPercent">0%</span></div>
+        <progress id="analysisProgress" max="100" value="0"></progress>
+      </div>
+      <div id="analysisSummary" class="analysis-summary hidden">
+        <div class="stats stats-six">
+          <div class="stat"><span>格納チャンク</span><strong id="chunkTotal">0</strong></div>
+          <div class="stat"><span>生成完了（full）</span><strong id="chunkFull">0</strong></div>
+          <div class="stat"><span>生成途中</span><strong id="chunkIncomplete">0</strong></div>
+          <div class="stat"><span>Status不明</span><strong id="chunkUnknown">0</strong></div>
+          <div class="stat"><span>解析エラー</span><strong id="chunkErrors">0</strong></div>
+          <div class="stat"><span>未対応圧縮</span><strong id="chunkUnsupported">0</strong></div>
+        </div>
+        <h3>検出した生成Status</h3>
+        <div class="table-wrap">
+          <table><thead><tr><th>Status</th><th>チャンク数</th><th>判定</th></tr></thead><tbody id="statusTable"></tbody></table>
+        </div>
+        <h3>regionファイル別の解析結果</h3>
+        <div class="table-wrap">
+          <table><thead><tr><th>ディメンション</th><th>ファイル</th><th>格納数</th><th>full</th><th>途中</th><th>不明</th><th>エラー等</th></tr></thead><tbody id="regionAnalysisTable"></tbody></table>
+        </div>
+        <p id="analysisNote" class="small muted"></p>
+      </div>
+    </section>
+
     <section id="filesPanel" class="panel hidden">
       <div class="panel-heading">
-        <div><h2>検出したファイル</h2><p class="muted">次の段階で、ここに表示されたファイルを解析します。</p></div>
+        <div><h2>検出したファイル</h2><p class="muted">ZIP内で見つかったregion / poiファイルです。</p></div>
       </div>
       <div class="filter-row">
         <label for="fileFilter">表示対象</label>
@@ -63,7 +100,7 @@
       </div>
       <p id="fileShown" class="muted small"></p>
     </section>
-    <footer><p>足跡チェッカー · 開発版</p><p class="small muted">現在はZIP読み込みとフォルダ構成の確認まで対応しています。</p></footer>
+    <footer><p>足跡チェッカー · 開発版</p><p class="small muted">第2段階：regionファイルとチャンクNBTの解析に対応。</p></footer>
   </main>
   <script src="jszip.min.js"></script>
   <script src="app.js"></script>
