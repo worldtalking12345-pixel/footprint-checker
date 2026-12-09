@@ -16,16 +16,26 @@
     </header>
     <section class="panel">
       <div class="panel-heading">
-        <div><h2>ワールドデータ</h2><p class="muted">PC内のワールドフォルダを選択してください。</p></div>
+        <div><h2>ワールドデータ</h2><p class="muted">MinecraftのワールドフォルダをZIP形式に圧縮して選択してください。</p></div>
         <span class="step">STEP 1</span>
       </div>
-      <div class="actions">
-        <button id="chooseFolder" class="primary" type="button">ワールドフォルダを選択</button>
-        <button id="clearSelection" class="secondary" type="button" disabled>選択解除</button>
-        <input id="folderInput" type="file" webkitdirectory directory multiple hidden>
+      <div class="howto">
+        <strong>ZIPファイルの作り方（Windows）</strong>
+        <ol>
+          <li>Minecraftの <code>saves</code> フォルダを開きます。</li>
+          <li>読み込みたいワールドのフォルダを右クリックします。</li>
+          <li>「ZIPファイルに圧縮する」または「送る → 圧縮(zip形式)フォルダー」を選びます。</li>
+          <li>作成されたZIPファイルを下のボタンから選択します。</li>
+        </ol>
+        <p class="small muted">ZIPの中にはワールドフォルダそのものを入れてください。region / poi フォルダだけを個別に圧縮する必要はありません。</p>
       </div>
-      <p class="privacy"><span class="lock">🔒</span> ワールドデータはブラウザ内で処理され、サーバーには送信されません。</p>
-      <div id="status" class="status" role="status" aria-live="polite">まだワールドが選択されていません。</div>
+      <div class="actions">
+        <button id="chooseZip" class="primary" type="button">ワールドのZIPファイルを選択</button>
+        <button id="clearSelection" class="secondary" type="button" disabled>選択解除</button>
+        <input id="zipInput" type="file" accept=".zip,application/zip" hidden>
+      </div>
+      <p class="privacy"><span class="lock">🔒</span> ZIPファイルはブラウザ内で処理され、サーバーには送信されません。</p>
+      <div id="status" class="status" role="status" aria-live="polite">まだZIPファイルが選択されていません。</div>
     </section>
     <section id="summaryPanel" class="panel hidden">
       <div class="panel-heading">
@@ -53,8 +63,9 @@
       </div>
       <p id="fileShown" class="muted small"></p>
     </section>
-    <footer><p>足跡チェッカー · 開発版</p><p class="small muted">現在はフォルダ構成の確認まで対応しています。</p></footer>
+    <footer><p>足跡チェッカー · 開発版</p><p class="small muted">現在はZIP読み込みとフォルダ構成の確認まで対応しています。</p></footer>
   </main>
+  <script src="jszip.min.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
