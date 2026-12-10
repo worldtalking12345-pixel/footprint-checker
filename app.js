@@ -242,7 +242,7 @@ async function parseRegionFile(file) {
     path:file.path, name:file.name, dimensionLabel:file.dimensionLabel,
     chunkCount:0, fullCount:0, incompleteCount:0, unknownCount:0,
     errorCount:0, unsupportedCount:0, statuses:new Map(), dataVersions:new Map(),
-    errorReasons:new Map(), errorExamples:[], errors:[]
+    errorReasons:new Map(), errorExamples:[], errors:[], mapChunks:[]
   };
   if (view.byteLength < 8192) {
     result.errorCount++;
@@ -287,14 +287,18 @@ async function parseRegionFile(file) {
       const nbtBuffer = await decompressChunk(compressed, compression);
       const info = readChunkNbtInfo(nbtBuffer);
       if (info.dataVersion !== null) addCount(result.dataVersions, String(info.dataVersion));
+      const chunkX = Number.isInteger(info.xPos) ? info.xPos : regionX * 32 + localX;
+      const chunkZ = Number.isInteger(info.zPos) ? info.zPos : regionZ * 32 + localZ;
+      let mapStatus = "unknown";
       if (info.status === null || info.status === "") {
         result.unknownCount++;
         addCount(result.statuses, "(Statusなし)");
       } else {
         addCount(result.statuses, info.status);
-        if (info.status === "minecraft:full" || info.status === "full") result.fullCount++;
-        else result.incompleteCount++;
+        if (info.status === "minecraft:full" || info.status === "full") { result.fullCount++; mapStatus = "full"; }
+        else { result.incompleteCount++; mapStatus = "incomplete"; }
       }
+      result.mapChunks.push({x:chunkX,z:chunkZ,status:mapStatus,dimension:file.dimensionLabel,statusText:info.status || "Statusなし"});
     } catch (error) {
       if (error instanceof UnsupportedCompressionError) {
         result.unsupportedCount++;
@@ -337,7 +341,7 @@ async function renderAnalysis(results) {
   const reasons=new Map();for(const file of results)for(const [reason,count] of file.errorReasons||[])addCount(reasons,reason,count);
   const top=[...reasons.entries()].sort((a,b)=>b[1]-a[1]).slice(0,5).map(([r,n])=>`${r}（${n}件）`).join(' / ');
   document.getElementById('analysisNote').textContent=`取得したDataVersion：${versionText}。生成完了はStatusが minecraft:full のものです。POIファイルのNBT解析は次の段階で行います。`+(top?`\nエラー内訳：${top}`:'');
-  document.getElementById('analysisSummary').classList.remove('hidden'); lastAnalysis=results;
+  document.getElementById('analysisSummary').classList.remove('hidden'); lastAnalysis=results; showChunkMap(results); rebuildMapLookup();
 }
 function downloadErrorCsv(){
   if(!lastAnalysis)return;const errors=lastAnalysis.flatMap(f=>f.errors||[]);if(!errors.length)return;
@@ -401,6 +405,104 @@ async function startAnalysis() {
   }
 }
 
+
+// Canvas chunk map: each parsed chunk is drawn as one small cell.
+const mapCanvas = document.getElementById("chunkMap");
+const mapCtx = mapCanvas.getContext("2d");
+const mapWrap = mapCanvas.parentElement;
+const mapTooltip = document.getElementById("mapTooltip");
+const mapDimension = document.getElementById("mapDimension");
+let mapChunks = [];
+let mapView = {scale: 8, offsetX: 0, offsetY: 0};
+let mapBounds = null;
+let mapDragging = false;
+let mapLastPointer = null;
+let mapCssWidth = 0, mapCssHeight = 0;
+function visibleMapChunks() {
+  const selected = mapDimension.value;
+  return selected === "all" ? mapChunks : mapChunks.filter(c => c.dimension === selected);
+}
+function resizeMapCanvas() {
+  if (!mapCanvas || mapWrap.clientWidth === 0) return;
+  const rect = mapWrap.getBoundingClientRect();
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  mapCssWidth = rect.width; mapCssHeight = Math.max(420, Math.min(680, window.innerHeight * 0.68));
+  mapCanvas.style.height = `${mapCssHeight}px`;
+  mapCanvas.width = Math.round(mapCssWidth * dpr);
+  mapCanvas.height = Math.round(mapCssHeight * dpr);
+  mapCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  drawChunkMap();
+}
+function mapWorldToScreen(x,z) { return {x:mapView.offsetX + x * mapView.scale, y:mapView.offsetY + z * mapView.scale}; }
+function fitChunkMap() {
+  const chunks = visibleMapChunks();
+  if (!chunks.length || !mapCssWidth || !mapCssHeight) { drawChunkMap(); return; }
+  let minX=Infinity,minZ=Infinity,maxX=-Infinity,maxZ=-Infinity;
+  for (const c of chunks) { minX=Math.min(minX,c.x); minZ=Math.min(minZ,c.z); maxX=Math.max(maxX,c.x); maxZ=Math.max(maxZ,c.z); }
+  mapBounds={minX,minZ,maxX,maxZ};
+  const spanX=Math.max(1,maxX-minX+1), spanZ=Math.max(1,maxZ-minZ+1);
+  const padding=28;
+  mapView.scale=Math.max(0.35,Math.min(24,(Math.min((mapCssWidth-padding*2)/spanX,(mapCssHeight-padding*2)/spanZ))));
+  mapView.offsetX=(mapCssWidth-spanX*mapView.scale)/2-minX*mapView.scale;
+  mapView.offsetY=(mapCssHeight-spanZ*mapView.scale)/2-minZ*mapView.scale;
+  drawChunkMap();
+}
+function drawChunkMap() {
+  if (!mapCtx || !mapCssWidth || !mapCssHeight) return;
+  mapCtx.clearRect(0,0,mapCssWidth,mapCssHeight);
+  mapCtx.fillStyle="#f7faf7";mapCtx.fillRect(0,0,mapCssWidth,mapCssHeight);
+  const chunks=visibleMapChunks();
+  if (!chunks.length) { mapCtx.fillStyle="#68756c";mapCtx.font="14px system-ui";mapCtx.textAlign="center";mapCtx.fillText("表示できるチャンクがありません",mapCssWidth/2,mapCssHeight/2);return; }
+  const s=mapView.scale;
+  const colors={full:"#84cc16",incomplete:"#9ca3af",unknown:"#f59e0b"};
+  // Avoid drawing sub-pixel gaps at low zoom levels.
+  mapCtx.globalAlpha=0.96;
+  for (const c of chunks) {
+    const p=mapWorldToScreen(c.x,c.z);
+    if(p.x+s<0||p.y+s<0||p.x>mapCssWidth||p.y>mapCssHeight)continue;
+    mapCtx.fillStyle=colors[c.status]||colors.unknown;
+    mapCtx.fillRect(Math.floor(p.x),Math.floor(p.y),Math.max(1,Math.ceil(s)),Math.max(1,Math.ceil(s)));
+  }
+  mapCtx.globalAlpha=1;
+  document.getElementById("mapInfo").textContent=`表示中：${chunks.length.toLocaleString("ja-JP")} チャンク / 1チャンク＝16×16ブロック　·　マウスホイールで拡大・縮小、左ドラッグで移動`;
+}
+function setMapZoom(factor, clientX=mapCssWidth/2, clientY=mapCssHeight/2) {
+  const before=mapView.scale; const after=Math.max(0.15,Math.min(80,before*factor));
+  const rect=mapCanvas.getBoundingClientRect(); const px=clientX-rect.left, py=clientY-rect.top;
+  const wx=(px-mapView.offsetX)/before, wz=(py-mapView.offsetY)/before;
+  mapView.scale=after;mapView.offsetX=px-wx*after;mapView.offsetY=py-wz*after;drawChunkMap();
+}
+function showChunkMap(results) {
+  mapChunks=results.flatMap(r=>r.mapChunks||[]);
+  const dims=[...new Set(mapChunks.map(c=>c.dimension))].sort((a,b)=>a.localeCompare(b,"ja"));
+  mapDimension.replaceChildren();
+  const all=document.createElement("option");all.value="all";all.textContent="すべてのディメンション";mapDimension.append(all);
+  for(const dim of dims){const option=document.createElement("option");option.value=dim;option.textContent=dim;mapDimension.append(option)}
+  document.getElementById("mapPanel").classList.remove("hidden");
+  requestAnimationFrame(()=>{resizeMapCanvas();fitChunkMap();});
+}
+mapDimension.addEventListener("change",fitChunkMap);
+document.getElementById("mapFit").addEventListener("click",fitChunkMap);
+document.getElementById("mapZoomIn").addEventListener("click",()=>setMapZoom(1.35));
+document.getElementById("mapZoomOut").addEventListener("click",()=>setMapZoom(1/1.35));
+mapCanvas.addEventListener("wheel",event=>{event.preventDefault();setMapZoom(event.deltaY<0?1.18:1/1.18,event.clientX,event.clientY);},{passive:false});
+mapCanvas.addEventListener("pointerdown",event=>{if(event.button!==0)return;mapDragging=true;mapLastPointer={x:event.clientX,y:event.clientY};mapCanvas.setPointerCapture(event.pointerId);mapCanvas.classList.add("dragging");});
+mapCanvas.addEventListener("pointermove",event=>{
+  const rect=mapCanvas.getBoundingClientRect();
+  if(mapDragging&&mapLastPointer){mapView.offsetX+=event.clientX-mapLastPointer.x;mapView.offsetY+=event.clientY-mapLastPointer.y;mapLastPointer={x:event.clientX,y:event.clientY};drawChunkMap();return;}
+  const chunks=visibleMapChunks();if(!chunks.length)return;
+  const wx=Math.floor((event.clientX-rect.left-mapView.offsetX)/mapView.scale), wz=Math.floor((event.clientY-rect.top-mapView.offsetY)/mapView.scale);
+  // A lookup map keeps hover feedback quick even for large worlds.
+  const chunk=mapChunkLookup.get(`${mapDimension.value}|${wx}|${wz}`)||mapChunkLookup.get(`all|${wx}|${wz}`);
+  if(chunk){mapTooltip.textContent=`${chunk.dimension} / チャンク X: ${chunk.x}, Z: ${chunk.z} / ${chunk.statusText}`;mapTooltip.style.left=`${Math.min(event.clientX-rect.left+14,rect.width-280)}px`;mapTooltip.style.top=`${Math.max(8,event.clientY-rect.top+14)}px`;mapTooltip.classList.remove("hidden");}else mapTooltip.classList.add("hidden");
+});
+mapCanvas.addEventListener("pointerup",()=>{mapDragging=false;mapLastPointer=null;mapCanvas.classList.remove("dragging");});
+mapCanvas.addEventListener("pointercancel",()=>{mapDragging=false;mapLastPointer=null;mapCanvas.classList.remove("dragging");});
+mapCanvas.addEventListener("pointerleave",()=>{if(!mapDragging)mapTooltip.classList.add("hidden");});
+let mapChunkLookup=new Map();
+function rebuildMapLookup(){mapChunkLookup=new Map();for(const c of mapChunks){mapChunkLookup.set(`all|${c.x}|${c.z}`,c);mapChunkLookup.set(`${c.dimension}|${c.x}|${c.z}`,c);}}
+window.addEventListener("resize",()=>{if(!document.getElementById("mapPanel").classList.contains("hidden"))resizeMapCanvas();});
+
 async function handleZipSelection() {
   const file=zipInput.files && zipInput.files[0];
   if(!file){setStatus("ZIPファイルが選択されませんでした。");return;}
@@ -413,6 +515,7 @@ async function handleZipSelection() {
     discoveredFiles=entries.map(classifyEntry).filter(Boolean);
     selectedWorldName=file.name.replace(/\.zip$/i,"");
     lastAnalysis=null;
+    mapChunks=[]; mapChunkLookup.clear(); document.getElementById("mapPanel").classList.add("hidden");
     document.getElementById("analysisSummary").classList.add("hidden");
     document.getElementById("analysisProgressWrap").classList.add("hidden");
     document.getElementById("analysisProgress").value=0;
@@ -429,7 +532,7 @@ async function handleZipSelection() {
 }
 function clearSelection(){
   if(isAnalyzing) return;
-  discoveredFiles=[];currentZip=null;selectedWorldName="選択したワールド";zipInput.value="";lastAnalysis=null;
+  discoveredFiles=[];currentZip=null;selectedWorldName="選択したワールド";zipInput.value="";lastAnalysis=null;mapChunks=[];mapChunkLookup.clear();document.getElementById("mapPanel").classList.add("hidden");
   summaryPanel.classList.add("hidden");filesPanel.classList.add("hidden");analysisPanel.classList.add("hidden");
   document.getElementById("analysisSummary").classList.add("hidden");
   document.getElementById("analysisProgressWrap").classList.add("hidden");

@@ -90,6 +90,23 @@
       </div>
     </section>
 
+    <section id="mapPanel" class="panel hidden">
+      <div class="panel-heading">
+        <div><h2>チャンクマップ</h2><p class="muted">解析したチャンクの生成状態を地図上に表示します。</p></div>
+        <span class="step">STEP 3</span>
+      </div>
+      <div class="map-toolbar">
+        <label for="mapDimension">ディメンション</label>
+        <select id="mapDimension"><option value="all">すべて</option></select>
+        <button id="mapFit" class="secondary small-button" type="button">全体を表示</button>
+        <button id="mapZoomIn" class="secondary small-button" type="button" aria-label="拡大">＋</button>
+        <button id="mapZoomOut" class="secondary small-button" type="button" aria-label="縮小">－</button>
+      </div>
+      <div class="map-legend"><span><i class="legend-swatch full"></i>生成完了</span><span><i class="legend-swatch incomplete"></i>生成途中</span><span><i class="legend-swatch unknown"></i>Status不明</span></div>
+      <div class="map-wrap"><canvas id="chunkMap" aria-label="チャンク生成状況マップ"></canvas><div id="mapTooltip" class="map-tooltip hidden"></div></div>
+      <p id="mapInfo" class="small muted">マウスホイールで拡大・縮小、左ドラッグで移動できます。</p>
+    </section>
+
     <section id="filesPanel" class="panel hidden">
       <div class="panel-heading">
         <div><h2>検出したファイル</h2><p class="muted">ZIP内で見つかったregion / poiファイルです。</p></div>
@@ -104,7 +121,7 @@
       </div>
       <p id="fileShown" class="muted small"></p>
     </section>
-    <footer><p>足跡チェッカー · 開発版</p><p class="small muted">第2.2段階：全エラー一覧・CSV出力、段階的な結果表示に対応。</p></footer>
+    <footer><p>足跡チェッカー · 開発版</p><p class="small muted">第3.0段階：チャンクマップ描画、パン・ズーム、チャンク情報表示に対応。</p></footer>
   </main>
   <script src="jszip.min.js"></script>
   <script src="app.js"></script>
