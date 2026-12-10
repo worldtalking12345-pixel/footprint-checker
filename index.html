@@ -78,6 +78,10 @@
         <div class="table-wrap">
           <table><thead><tr><th>Status</th><th>チャンク数</th><th>判定</th></tr></thead><tbody id="statusTable"></tbody></table>
         </div>
+        <h3>解析エラー一覧</h3>
+        <div class="error-toolbar"><span id="errorCountLabel" class="muted small">0 件</span><button id="downloadErrors" class="secondary small-button" type="button" disabled>エラー一覧をCSVで保存</button></div>
+        <p class="small muted">エラーが発生したファイル・スロット番号・チャンク座標・原因をすべて表示します。ファイル全体のエラーはスロット番号を「-」で表示します。</p>
+        <div class="table-wrap error-table-wrap"><table><thead><tr><th>ディメンション</th><th>regionファイル</th><th>スロット</th><th>チャンクX</th><th>チャンクZ</th><th>原因</th></tr></thead><tbody id="errorTable"></tbody></table></div>
         <h3>regionファイル別の解析結果</h3>
         <div class="table-wrap">
           <table><thead><tr><th>ディメンション</th><th>ファイル</th><th>格納数</th><th>full</th><th>途中</th><th>不明</th><th>エラー等</th></tr></thead><tbody id="regionAnalysisTable"></tbody></table>
@@ -100,7 +104,7 @@
       </div>
       <p id="fileShown" class="muted small"></p>
     </section>
-    <footer><p>足跡チェッカー · 開発版</p><p class="small muted">第2段階：regionファイルとチャンクNBTの解析に対応。</p></footer>
+    <footer><p>足跡チェッカー · 開発版</p><p class="small muted">第2.2段階：全エラー一覧・CSV出力、段階的な結果表示に対応。</p></footer>
   </main>
   <script src="jszip.min.js"></script>
   <script src="app.js"></script>

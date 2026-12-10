@@ -242,11 +242,12 @@ async function parseRegionFile(file) {
     path:file.path, name:file.name, dimensionLabel:file.dimensionLabel,
     chunkCount:0, fullCount:0, incompleteCount:0, unknownCount:0,
     errorCount:0, unsupportedCount:0, statuses:new Map(), dataVersions:new Map(),
-    errorReasons:new Map(), errorExamples:[]
+    errorReasons:new Map(), errorExamples:[], errors:[]
   };
   if (view.byteLength < 8192) {
     result.errorCount++;
     result.fileError = "ファイルがヘッダーより小さい";
+    result.errors.push({path:file.path, name:file.name, dimension:file.dimensionLabel, slot:"-", reason:result.fileError});
     return result;
   }
   const entries = getMcaEntries(view);
@@ -254,6 +255,7 @@ async function parseRegionFile(file) {
   if (regionX === null || regionZ === null) {
     result.errorCount += entries.length || 1;
     result.fileError = "ファイル名が r.X.Z.mca 形式ではない";
+    result.errors.push({path:file.path, name:file.name, dimension:file.dimensionLabel, slot:"-", reason:result.fileError});
     return result;
   }
   const dir = file.path.slice(0, file.path.lastIndexOf("/") + 1);
@@ -301,68 +303,48 @@ async function parseRegionFile(file) {
         result.errorCount++;
         const reason = error && error.message ? error.message : String(error);
         addCount(result.errorReasons, reason);
-        if (result.errorExamples.length < 3) {
-          result.errorExamples.push(`slot ${slot.index}: ${reason}`);
-        }
+        result.errors.push({path:file.path, name:file.name, dimension:file.dimensionLabel,
+          slot:slot.index, chunkX:regionX * 32 + slot.localX,
+          chunkZ:regionZ * 32 + slot.localZ, reason});
+        if (result.errorExamples.length < 3) result.errorExamples.push(`slot ${slot.index}: ${reason}`);
       }
     }
   }
   return result;
 }
 
-function renderAnalysis(results) {
-  const totals = {chunks:0,full:0,incomplete:0,unknown:0,errors:0,unsupported:0};
-  const statuses = new Map();
-  const versions = new Map();
-  for (const file of results) {
-    totals.chunks += file.chunkCount;
-    totals.full += file.fullCount;
-    totals.incomplete += file.incompleteCount;
-    totals.unknown += file.unknownCount;
-    totals.errors += file.errorCount;
-    totals.unsupported += file.unsupportedCount;
-    for (const [key,value] of file.statuses) addCount(statuses,key,value);
-    for (const [key,value] of file.dataVersions) addCount(versions,key,value);
+async function renderAnalysis(results) {
+  const totals={chunks:0,full:0,incomplete:0,unknown:0,errors:0,unsupported:0};
+  const statuses=new Map(), versions=new Map(), allErrors=[];
+  for(const file of results){
+    totals.chunks+=file.chunkCount; totals.full+=file.fullCount; totals.incomplete+=file.incompleteCount;
+    totals.unknown+=file.unknownCount; totals.errors+=file.errorCount; totals.unsupported+=file.unsupportedCount;
+    for(const [k,v] of file.statuses)addCount(statuses,k,v);
+    for(const [k,v] of file.dataVersions)addCount(versions,k,v);
+    if(file.errors)allErrors.push(...file.errors);
   }
-  document.getElementById("chunkTotal").textContent = totals.chunks.toLocaleString("ja-JP");
-  document.getElementById("chunkFull").textContent = totals.full.toLocaleString("ja-JP");
-  document.getElementById("chunkIncomplete").textContent = totals.incomplete.toLocaleString("ja-JP");
-  document.getElementById("chunkUnknown").textContent = totals.unknown.toLocaleString("ja-JP");
-  document.getElementById("chunkErrors").textContent = totals.errors.toLocaleString("ja-JP");
-  document.getElementById("chunkUnsupported").textContent = totals.unsupported.toLocaleString("ja-JP");
-
-  const statusBody = document.getElementById("statusTable");
-  statusBody.replaceChildren();
-  for (const [status,count] of [...statuses.entries()].sort((a,b)=>b[1]-a[1])) {
-    const row=document.createElement("tr");
-    const judgment = status === "minecraft:full" || status === "full" ? "生成完了" : status === "(Statusなし)" ? "判定不可" : "生成途中";
-    [status,count.toLocaleString("ja-JP"),judgment].forEach(v=>{const cell=document.createElement("td");cell.textContent=v;row.append(cell);});
-    statusBody.append(row);
-  }
-  const regionBody=document.getElementById("regionAnalysisTable");
-  regionBody.replaceChildren();
-  for (const file of results) {
-    const row=document.createElement("tr");
-    const values=[file.dimensionLabel,file.name,file.chunkCount,file.fullCount,file.incompleteCount,file.unknownCount,file.errorCount+file.unsupportedCount];
-    values.forEach((v,i)=>{const cell=document.createElement("td");cell.textContent=String(v);if(i===1)cell.className="filename";row.append(cell);});
-    if(file.fileError) row.title=file.fileError;
-    regionBody.append(row);
-  }
-  const versionText = [...versions.entries()].map(([v,n])=>`${v}（${n}チャンク）`).join("、") || "取得できませんでした";
-  const errorReasons = new Map();
-  const errorExamples = [];
-  for (const file of results) {
-    for (const [reason,count] of file.errorReasons || []) addCount(errorReasons, reason, count);
-    for (const example of file.errorExamples || []) if (errorExamples.length < 8) errorExamples.push(`${file.name}: ${example}`);
-  }
-  const topReasons = [...errorReasons.entries()].sort((a,b)=>b[1]-a[1]).slice(0,5)
-    .map(([reason,count])=>`${reason}（${count}件）`).join(" / ");
-  const examplesText = errorExamples.length ? `\nエラー例：${errorExamples.join(" | ")}` : "";
-  document.getElementById("analysisNote").textContent =
-    `取得したDataVersion：${versionText}。生成完了はStatusが minecraft:full のものです。POIファイルのNBT解析は次の段階で行います。` +
-    (topReasons ? `\nエラー内訳：${topReasons}${examplesText}` : "");
-  document.getElementById("analysisSummary").classList.remove("hidden");
-  lastAnalysis = results;
+  for(const [id,key] of [['chunkTotal','chunks'],['chunkFull','full'],['chunkIncomplete','incomplete'],['chunkUnknown','unknown'],['chunkErrors','errors'],['chunkUnsupported','unsupported']])document.getElementById(id).textContent=totals[key].toLocaleString('ja-JP');
+  const statusBody=document.getElementById('statusTable'); statusBody.replaceChildren();
+  const statusRows=[...statuses.entries()].sort((a,b)=>b[1]-a[1]);
+  for(let i=0;i<statusRows.length;i+=100){const frag=document.createDocumentFragment();for(const [status,count] of statusRows.slice(i,i+100)){const row=document.createElement('tr');const judgment=status==='minecraft:full'||status==='full'?'生成完了':status==='(Statusなし)'?'判定不可':'生成途中';[status,count.toLocaleString('ja-JP'),judgment].forEach(v=>{const c=document.createElement('td');c.textContent=v;row.append(c)});frag.append(row)}statusBody.append(frag);await yieldToBrowser()}
+  const regionBody=document.getElementById('regionAnalysisTable'); regionBody.replaceChildren();
+  for(let i=0;i<results.length;i+=100){const frag=document.createDocumentFragment();for(const file of results.slice(i,i+100)){const row=document.createElement('tr');[file.dimensionLabel,file.name,file.chunkCount,file.fullCount,file.incompleteCount,file.unknownCount,file.errorCount+file.unsupportedCount].forEach((v,j)=>{const c=document.createElement('td');c.textContent=String(v);if(j===1)c.className='filename';row.append(c)});if(file.fileError)row.title=file.fileError;frag.append(row)}regionBody.append(frag);await yieldToBrowser()}
+  const errorBody=document.getElementById('errorTable'); errorBody.replaceChildren();
+  for(let i=0;i<allErrors.length;i+=100){const frag=document.createDocumentFragment();for(const e of allErrors.slice(i,i+100)){const row=document.createElement('tr');[e.dimension,e.name,e.slot,e.chunkX??'-',e.chunkZ??'-',e.reason].forEach((v,j)=>{const c=document.createElement('td');c.textContent=String(v);if(j===1)c.className='filename';row.append(c)});row.title=e.path;frag.append(row)}errorBody.append(frag);await yieldToBrowser()}
+  document.getElementById('errorCountLabel').textContent=`${allErrors.length.toLocaleString('ja-JP')} 件`;
+  document.getElementById('downloadErrors').disabled=allErrors.length===0;
+  const versionText=[...versions.entries()].map(([v,n])=>`${v}（${n}チャンク）`).join('、')||'取得できませんでした';
+  const reasons=new Map();for(const file of results)for(const [reason,count] of file.errorReasons||[])addCount(reasons,reason,count);
+  const top=[...reasons.entries()].sort((a,b)=>b[1]-a[1]).slice(0,5).map(([r,n])=>`${r}（${n}件）`).join(' / ');
+  document.getElementById('analysisNote').textContent=`取得したDataVersion：${versionText}。生成完了はStatusが minecraft:full のものです。POIファイルのNBT解析は次の段階で行います。`+(top?`\nエラー内訳：${top}`:'');
+  document.getElementById('analysisSummary').classList.remove('hidden'); lastAnalysis=results;
+}
+function downloadErrorCsv(){
+  if(!lastAnalysis)return;const errors=lastAnalysis.flatMap(f=>f.errors||[]);if(!errors.length)return;
+  const quote=v=>'"'+String(v??'').replaceAll('"','""')+'"';
+  const rows=[['ディメンション','regionファイル','ZIP内パス','スロット番号','チャンクX','チャンクZ','原因'],...errors.map(e=>[e.dimension,e.name,e.path,e.slot,e.chunkX??'',e.chunkZ??'',e.reason])];
+  const csv='\uFEFF'+rows.map(r=>r.map(quote).join(',')).join('\r\n');
+  const url=URL.createObjectURL(new Blob([csv],{type:'text/csv;charset=utf-8'}));const a=document.createElement('a');a.href=url;a.download='footprint_checker_errors.csv';document.body.append(a);a.click();a.remove();URL.revokeObjectURL(url);
 }
 
 async function startAnalysis() {
@@ -402,7 +384,9 @@ async function startAnalysis() {
       }
     });
     await Promise.all(workers);
-    renderAnalysis(results);
+    progressLabel.textContent = "解析結果を画面に反映しています…";
+    await yieldToBrowser();
+    await renderAnalysis(results);
     const totals = results.reduce((a,r)=>({chunks:a.chunks+r.chunkCount,full:a.full+r.fullCount,errors:a.errors+r.errorCount+r.unsupportedCount}),{chunks:0,full:0,errors:0});
     setStatus(`チャンク解析が完了しました（最大${Math.min(4, Math.max(1, navigator.hardwareConcurrency ? Math.floor(navigator.hardwareConcurrency / 2) : 3))}ファイルを並列処理）。格納チャンク ${totals.chunks.toLocaleString("ja-JP")} 件、生成完了 ${totals.full.toLocaleString("ja-JP")} 件。${totals.errors ? `確認が必要なチャンクが ${totals.errors.toLocaleString("ja-JP")} 件あります。` : ""}`,"success");
     progressLabel.textContent = "解析完了";
@@ -458,3 +442,4 @@ clearButton.addEventListener("click",clearSelection);
 fileFilter.addEventListener("change",updateFileTable);
 nameFilter.addEventListener("input",updateFileTable);
 analyzeButton.addEventListener("click",startAnalysis);
+document.getElementById("downloadErrors").addEventListener("click",downloadErrorCsv);
