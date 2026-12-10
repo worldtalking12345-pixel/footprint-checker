@@ -241,7 +241,8 @@ async function parseRegionFile(file) {
   const result = {
     path:file.path, name:file.name, dimensionLabel:file.dimensionLabel,
     chunkCount:0, fullCount:0, incompleteCount:0, unknownCount:0,
-    errorCount:0, unsupportedCount:0, statuses:new Map(), dataVersions:new Map()
+    errorCount:0, unsupportedCount:0, statuses:new Map(), dataVersions:new Map(),
+    errorReasons:new Map(), errorExamples:[]
   };
   if (view.byteLength < 8192) {
     result.errorCount++;
@@ -293,8 +294,17 @@ async function parseRegionFile(file) {
         else result.incompleteCount++;
       }
     } catch (error) {
-      if (error instanceof UnsupportedCompressionError) result.unsupportedCount++;
-      else result.errorCount++;
+      if (error instanceof UnsupportedCompressionError) {
+        result.unsupportedCount++;
+        addCount(result.errorReasons, `未対応圧縮方式 ${error.code}`);
+      } else {
+        result.errorCount++;
+        const reason = error && error.message ? error.message : String(error);
+        addCount(result.errorReasons, reason);
+        if (result.errorExamples.length < 3) {
+          result.errorExamples.push(`slot ${slot.index}: ${reason}`);
+        }
+      }
     }
   }
   return result;
@@ -339,8 +349,18 @@ function renderAnalysis(results) {
     regionBody.append(row);
   }
   const versionText = [...versions.entries()].map(([v,n])=>`${v}（${n}チャンク）`).join("、") || "取得できませんでした";
+  const errorReasons = new Map();
+  const errorExamples = [];
+  for (const file of results) {
+    for (const [reason,count] of file.errorReasons || []) addCount(errorReasons, reason, count);
+    for (const example of file.errorExamples || []) if (errorExamples.length < 8) errorExamples.push(`${file.name}: ${example}`);
+  }
+  const topReasons = [...errorReasons.entries()].sort((a,b)=>b[1]-a[1]).slice(0,5)
+    .map(([reason,count])=>`${reason}（${count}件）`).join(" / ");
+  const examplesText = errorExamples.length ? `\nエラー例：${errorExamples.join(" | ")}` : "";
   document.getElementById("analysisNote").textContent =
-    `取得したDataVersion：${versionText}。生成完了はStatusが minecraft:full のものです。POIファイルのNBT解析は次の段階で行います。`;
+    `取得したDataVersion：${versionText}。生成完了はStatusが minecraft:full のものです。POIファイルのNBT解析は次の段階で行います。` +
+    (topReasons ? `\nエラー内訳：${topReasons}${examplesText}` : "");
   document.getElementById("analysisSummary").classList.remove("hidden");
   lastAnalysis = results;
 }
@@ -360,19 +380,31 @@ async function startAnalysis() {
   const progressPercent = document.getElementById("progressPercent");
   const results = [];
   try {
-    for (let i=0;i<regionFiles.length;i++) {
-      const file = regionFiles[i];
-      progressLabel.textContent = `解析中：${file.dimensionLabel} / ${file.name} (${i+1}/${regionFiles.length})`;
-      const result = await parseRegionFile(file);
-      results.push(result);
-      const percent = Math.round(((i+1)/regionFiles.length)*100);
-      progress.value = percent;
-      progressPercent.textContent = `${percent}%`;
-      await yieldToBrowser();
-    }
+    // Process a small number of region files concurrently. This keeps the
+    // browser responsive while avoiding loading too many large region files at once.
+    const concurrency = Math.min(4, Math.max(1, navigator.hardwareConcurrency ? Math.floor(navigator.hardwareConcurrency / 2) : 3));
+    let nextIndex = 0;
+    let completed = 0;
+    const workers = Array.from({length: Math.min(concurrency, regionFiles.length)}, async (_, workerIndex) => {
+      while (true) {
+        const index = nextIndex++;
+        if (index >= regionFiles.length) return;
+        const file = regionFiles[index];
+        progressLabel.textContent = `解析中：${file.dimensionLabel} / ${file.name} (${completed+1}/${regionFiles.length})`;
+        const result = await parseRegionFile(file);
+        results[index] = result;
+        completed++;
+        const percent = Math.round((completed / regionFiles.length) * 100);
+        progress.value = percent;
+        progressPercent.textContent = `${percent}%`;
+        progressLabel.textContent = `解析中：${completed.toLocaleString("ja-JP")} / ${regionFiles.length.toLocaleString("ja-JP")} ファイル`;
+        if (workerIndex === 0 || completed % 2 === 0) await yieldToBrowser();
+      }
+    });
+    await Promise.all(workers);
     renderAnalysis(results);
     const totals = results.reduce((a,r)=>({chunks:a.chunks+r.chunkCount,full:a.full+r.fullCount,errors:a.errors+r.errorCount+r.unsupportedCount}),{chunks:0,full:0,errors:0});
-    setStatus(`チャンク解析が完了しました。格納チャンク ${totals.chunks.toLocaleString("ja-JP")} 件、生成完了 ${totals.full.toLocaleString("ja-JP")} 件。${totals.errors ? `確認が必要なチャンクが ${totals.errors.toLocaleString("ja-JP")} 件あります。` : ""}`,"success");
+    setStatus(`チャンク解析が完了しました（最大${Math.min(4, Math.max(1, navigator.hardwareConcurrency ? Math.floor(navigator.hardwareConcurrency / 2) : 3))}ファイルを並列処理）。格納チャンク ${totals.chunks.toLocaleString("ja-JP")} 件、生成完了 ${totals.full.toLocaleString("ja-JP")} 件。${totals.errors ? `確認が必要なチャンクが ${totals.errors.toLocaleString("ja-JP")} 件あります。` : ""}`,"success");
     progressLabel.textContent = "解析完了";
   } catch(error) {
     console.error(error);
