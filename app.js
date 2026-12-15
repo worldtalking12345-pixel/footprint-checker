@@ -330,7 +330,7 @@ async function renderAnalysis(results) {
   for(const [id,key] of [['chunkTotal','chunks'],['chunkFull','full'],['chunkIncomplete','incomplete'],['chunkUnknown','unknown'],['chunkErrors','errors'],['chunkUnsupported','unsupported']])document.getElementById(id).textContent=totals[key].toLocaleString('ja-JP');
   const statusBody=document.getElementById('statusTable'); statusBody.replaceChildren();
   const statusRows=[...statuses.entries()].sort((a,b)=>b[1]-a[1]);
-  for(let i=0;i<statusRows.length;i+=100){const frag=document.createDocumentFragment();for(const [status,count] of statusRows.slice(i,i+100)){const row=document.createElement('tr');const judgment=status==='minecraft:full'||status==='full'?'生成完了':status==='(Statusなし)'?'判定不可':'生成途中';[status,count.toLocaleString('ja-JP'),judgment].forEach(v=>{const c=document.createElement('td');c.textContent=v;row.append(c)});frag.append(row)}statusBody.append(frag);await yieldToBrowser()}
+  for(let i=0;i<statusRows.length;i+=100){const frag=document.createDocumentFragment();for(const [status,count] of statusRows.slice(i,i+100)){const row=document.createElement('tr');const judgment=status==='minecraft:full'||status==='full'?'生成完了':status==='(Statusなし)'?'Status不明':'未生成';[status,count.toLocaleString('ja-JP'),judgment].forEach(v=>{const c=document.createElement('td');c.textContent=v;row.append(c)});frag.append(row)}statusBody.append(frag);await yieldToBrowser()}
   const regionBody=document.getElementById('regionAnalysisTable'); regionBody.replaceChildren();
   for(let i=0;i<results.length;i+=100){const frag=document.createDocumentFragment();for(const file of results.slice(i,i+100)){const row=document.createElement('tr');[file.dimensionLabel,file.name,file.chunkCount,file.fullCount,file.incompleteCount,file.unknownCount,file.errorCount+file.unsupportedCount].forEach((v,j)=>{const c=document.createElement('td');c.textContent=String(v);if(j===1)c.className='filename';row.append(c)});if(file.fileError)row.title=file.fileError;frag.append(row)}regionBody.append(frag);await yieldToBrowser()}
   const errorBody=document.getElementById('errorTable'); errorBody.replaceChildren();
@@ -341,7 +341,7 @@ async function renderAnalysis(results) {
   const reasons=new Map();for(const file of results)for(const [reason,count] of file.errorReasons||[])addCount(reasons,reason,count);
   const top=[...reasons.entries()].sort((a,b)=>b[1]-a[1]).slice(0,5).map(([r,n])=>`${r}（${n}件）`).join(' / ');
   document.getElementById('analysisNote').textContent=`取得したDataVersion：${versionText}。生成完了はStatusが minecraft:full のものです。POIファイルのNBT解析は次の段階で行います。`+(top?`\nエラー内訳：${top}`:'');
-  document.getElementById('analysisSummary').classList.remove('hidden'); lastAnalysis=results; showChunkMap(results); rebuildMapLookup();
+  document.getElementById('analysisSummary').classList.remove('hidden'); lastAnalysis=results; showChunkMap(results);
 }
 function downloadErrorCsv(){
   if(!lastAnalysis)return;const errors=lastAnalysis.flatMap(f=>f.errors||[]);if(!errors.length)return;
@@ -406,102 +406,286 @@ async function startAnalysis() {
 }
 
 
-// Canvas chunk map: each parsed chunk is drawn as one small cell.
+// Canvas chunk map: square, bounded world view centered on block coordinate (0, 0).
 const mapCanvas = document.getElementById("chunkMap");
 const mapCtx = mapCanvas.getContext("2d");
 const mapWrap = mapCanvas.parentElement;
 const mapTooltip = document.getElementById("mapTooltip");
 const mapDimension = document.getElementById("mapDimension");
 let mapChunks = [];
-let mapView = {scale: 8, offsetX: 0, offsetY: 0};
-let mapBounds = null;
+let mapChunksByDimension = new Map();
+let mapChunkLookup = new Map();
+let mapView = {scale: 1, offsetX: 0, offsetY: 0}; // pixels per block
+let mapRadiusChunks = 10;
+let mapPlot = {x: 58, y: 18, size: 300};
 let mapDragging = false;
 let mapLastPointer = null;
 let mapCssWidth = 0, mapCssHeight = 0;
+let mapDrawPending = false;
+
+const WORLD_BORDER_BLOCKS = 59999968;
+const WORLD_HALF_BLOCKS = WORLD_BORDER_BLOCKS / 2;
+const MAX_CHUNK_RADIUS = Math.floor(WORLD_HALF_BLOCKS / 16);
+
 function visibleMapChunks() {
-  const selected = mapDimension.value;
-  return selected === "all" ? mapChunks : mapChunks.filter(c => c.dimension === selected);
+  return mapChunksByDimension.get(mapDimension.value) || [];
+}
+function calculateMapRadius(chunks) {
+  let farthestDistance = 0;
+  for (const chunk of chunks) {
+    farthestDistance = Math.max(farthestDistance, Math.hypot(chunk.x, chunk.z));
+  }
+  return Math.min(MAX_CHUNK_RADIUS, Math.ceil(farthestDistance) + 10);
+}
+function scheduleMapDraw() {
+  if (mapDrawPending) return;
+  mapDrawPending = true;
+  requestAnimationFrame(() => {
+    mapDrawPending = false;
+    drawChunkMap();
+  });
+}
+function updateMapPlot() {
+  const margins = {left: 58, right: 66, top: 18, bottom: 54};
+  const availableWidth = Math.max(100, mapCssWidth - margins.left - margins.right);
+  const availableHeight = Math.max(100, mapCssHeight - margins.top - margins.bottom);
+  const size = Math.min(availableWidth, availableHeight);
+  mapPlot = {
+    x: margins.left + (availableWidth - size) / 2,
+    y: margins.top + (availableHeight - size) / 2,
+    size
+  };
 }
 function resizeMapCanvas() {
   if (!mapCanvas || mapWrap.clientWidth === 0) return;
-  const rect = mapWrap.getBoundingClientRect();
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  mapCssWidth = rect.width; mapCssHeight = Math.max(420, Math.min(680, window.innerHeight * 0.68));
+  mapCssWidth = Math.max(320, mapWrap.clientWidth);
+  mapCssHeight = mapCssWidth;
   mapCanvas.style.height = `${mapCssHeight}px`;
   mapCanvas.width = Math.round(mapCssWidth * dpr);
   mapCanvas.height = Math.round(mapCssHeight * dpr);
   mapCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  updateMapPlot();
   drawChunkMap();
 }
-function mapWorldToScreen(x,z) { return {x:mapView.offsetX + x * mapView.scale, y:mapView.offsetY + z * mapView.scale}; }
+function blockToScreen(blockX, blockZ) {
+  return {
+    x: mapPlot.x + mapPlot.size / 2 + blockX * mapView.scale + mapView.offsetX,
+    y: mapPlot.y + mapPlot.size / 2 - blockZ * mapView.scale + mapView.offsetY
+  };
+}
 function fitChunkMap() {
   const chunks = visibleMapChunks();
-  if (!chunks.length || !mapCssWidth || !mapCssHeight) { drawChunkMap(); return; }
-  let minX=Infinity,minZ=Infinity,maxX=-Infinity,maxZ=-Infinity;
-  for (const c of chunks) { minX=Math.min(minX,c.x); minZ=Math.min(minZ,c.z); maxX=Math.max(maxX,c.x); maxZ=Math.max(maxZ,c.z); }
-  mapBounds={minX,minZ,maxX,maxZ};
-  const spanX=Math.max(1,maxX-minX+1), spanZ=Math.max(1,maxZ-minZ+1);
-  const padding=28;
-  mapView.scale=Math.max(0.35,Math.min(24,(Math.min((mapCssWidth-padding*2)/spanX,(mapCssHeight-padding*2)/spanZ))));
-  mapView.offsetX=(mapCssWidth-spanX*mapView.scale)/2-minX*mapView.scale;
-  mapView.offsetY=(mapCssHeight-spanZ*mapView.scale)/2-minZ*mapView.scale;
+  mapRadiusChunks = calculateMapRadius(chunks);
+  mapView.offsetX = 0;
+  mapView.offsetY = 0;
+  mapView.scale = mapPlot.size / (mapRadiusChunks * 32);
   drawChunkMap();
+}
+function niceTickStep(maxAbsBlock) {
+  const target = Math.max(1, maxAbsBlock / 2);
+  const power = Math.pow(10, Math.floor(Math.log10(target)));
+  for (const multiplier of [1, 2, 5, 10]) {
+    const step = multiplier * power;
+    if (step >= target) return step;
+  }
+  return 10 * power;
 }
 function drawChunkMap() {
   if (!mapCtx || !mapCssWidth || !mapCssHeight) return;
-  mapCtx.clearRect(0,0,mapCssWidth,mapCssHeight);
-  mapCtx.fillStyle="#f7faf7";mapCtx.fillRect(0,0,mapCssWidth,mapCssHeight);
-  const chunks=visibleMapChunks();
-  if (!chunks.length) { mapCtx.fillStyle="#68756c";mapCtx.font="14px system-ui";mapCtx.textAlign="center";mapCtx.fillText("表示できるチャンクがありません",mapCssWidth/2,mapCssHeight/2);return; }
-  const s=mapView.scale;
-  const colors={full:"#84cc16",incomplete:"#9ca3af",unknown:"#f59e0b"};
-  // Avoid drawing sub-pixel gaps at low zoom levels.
-  mapCtx.globalAlpha=0.96;
-  for (const c of chunks) {
-    const p=mapWorldToScreen(c.x,c.z);
-    if(p.x+s<0||p.y+s<0||p.x>mapCssWidth||p.y>mapCssHeight)continue;
-    mapCtx.fillStyle=colors[c.status]||colors.unknown;
-    mapCtx.fillRect(Math.floor(p.x),Math.floor(p.y),Math.max(1,Math.ceil(s)),Math.max(1,Math.ceil(s)));
+  mapCtx.clearRect(0, 0, mapCssWidth, mapCssHeight);
+  mapCtx.fillStyle = "#ffffff";
+  mapCtx.fillRect(0, 0, mapCssWidth, mapCssHeight);
+
+  const plot = mapPlot;
+  const chunks = visibleMapChunks();
+  const centerX = plot.x + plot.size / 2 + mapView.offsetX;
+  const centerY = plot.y + plot.size / 2 + mapView.offsetY;
+  const radiusBlocks = mapRadiusChunks * 16;
+  const extent = radiusBlocks * 2;
+  const topLeftX = centerX - radiusBlocks * mapView.scale;
+  const topLeftY = centerY - radiusBlocks * mapView.scale;
+
+  mapCtx.save();
+  mapCtx.beginPath();
+  mapCtx.rect(plot.x, plot.y, plot.size, plot.size);
+  mapCtx.clip();
+
+  // The entire square starts as ungenerated (gray). Only known states are overpainted.
+  mapCtx.fillStyle = "#bdbdbd";
+  mapCtx.fillRect(topLeftX, topLeftY, extent * mapView.scale, extent * mapView.scale);
+
+  const cellSize = 16 * mapView.scale;
+  for (const chunk of chunks) {
+    if (chunk.status !== "full" && chunk.status !== "unknown") continue;
+    if (Math.abs(chunk.x) > mapRadiusChunks || Math.abs(chunk.z) > mapRadiusChunks) continue;
+    const p = blockToScreen(chunk.x * 16, chunk.z * 16);
+    if (p.x + cellSize < plot.x || p.x > plot.x + plot.size ||
+        p.y - cellSize > plot.y + plot.size || p.y < plot.y) continue;
+    mapCtx.fillStyle = chunk.status === "full" ? "#08cf4b" : "#f59e0b";
+    // Chunk Z increases northward, so the cell extends upward on screen.
+    mapCtx.fillRect(Math.floor(p.x), Math.floor(p.y - cellSize),
+                    Math.max(1, Math.ceil(cellSize)), Math.max(1, Math.ceil(cellSize)));
   }
-  mapCtx.globalAlpha=1;
-  document.getElementById("mapInfo").textContent=`表示中：${chunks.length.toLocaleString("ja-JP")} チャンク / 1チャンク＝16×16ブロック　·　マウスホイールで拡大・縮小、左ドラッグで移動`;
+  mapCtx.restore();
+
+  // Square frame and X/Z block-coordinate rulers.
+  mapCtx.strokeStyle = "#202820";
+  mapCtx.lineWidth = 2;
+  mapCtx.strokeRect(plot.x, plot.y, plot.size, plot.size);
+  mapCtx.fillStyle = "#202820";
+  mapCtx.font = "12px system-ui, sans-serif";
+  mapCtx.textAlign = "center";
+  mapCtx.textBaseline = "top";
+
+  const visibleHalfRange = Math.min(radiusBlocks, plot.size / (2 * mapView.scale));
+  const tickStep = niceTickStep(visibleHalfRange);
+  const firstTick = Math.ceil(-radiusBlocks / tickStep) * tickStep;
+  for (let value = firstTick; value <= radiusBlocks; value += tickStep) {
+    const x = centerX + value * mapView.scale;
+    const y = centerY - value * mapView.scale;
+    if (x >= plot.x && x <= plot.x + plot.size) {
+      mapCtx.beginPath();
+      mapCtx.moveTo(x, plot.y + plot.size);
+      mapCtx.lineTo(x, plot.y + plot.size + 5);
+      mapCtx.stroke();
+      mapCtx.fillText(value.toLocaleString("ja-JP"), x, plot.y + plot.size + 8);
+    }
+    if (y >= plot.y && y <= plot.y + plot.size) {
+      mapCtx.beginPath();
+      mapCtx.moveTo(plot.x + plot.size, y);
+      mapCtx.lineTo(plot.x + plot.size + 5, y);
+      mapCtx.stroke();
+      mapCtx.textAlign = "left";
+      mapCtx.textBaseline = "middle";
+      mapCtx.fillText(value.toLocaleString("ja-JP"), plot.x + plot.size + 9, y);
+      mapCtx.textAlign = "center";
+      mapCtx.textBaseline = "top";
+    }
+  }
+  mapCtx.font = "bold 12px system-ui, sans-serif";
+  mapCtx.textAlign = "center";
+  mapCtx.fillText("X", plot.x + plot.size / 2, mapCssHeight - 14);
+  mapCtx.save();
+  mapCtx.translate(mapCssWidth - 12, plot.y + plot.size / 2);
+  mapCtx.rotate(-Math.PI / 2);
+  mapCtx.fillText("Z", 0, 0);
+  mapCtx.restore();
+
+  document.getElementById("mapInfo").textContent =
+    `表示範囲：中心から約${radiusBlocks.toLocaleString("ja-JP")}ブロック（正方形） · 緑：生成完了 / 橙：Status不明 / 灰：未生成`;
 }
-function setMapZoom(factor, clientX=mapCssWidth/2, clientY=mapCssHeight/2) {
-  const before=mapView.scale; const after=Math.max(0.15,Math.min(80,before*factor));
-  const rect=mapCanvas.getBoundingClientRect(); const px=clientX-rect.left, py=clientY-rect.top;
-  const wx=(px-mapView.offsetX)/before, wz=(py-mapView.offsetY)/before;
-  mapView.scale=after;mapView.offsetX=px-wx*after;mapView.offsetY=py-wz*after;drawChunkMap();
+function setMapZoom(factor, clientX = null, clientY = null) {
+  const before = mapView.scale;
+  const after = Math.max(0.00001, Math.min(80, before * factor));
+  const rect = mapCanvas.getBoundingClientRect();
+  const px = clientX == null ? mapPlot.x + mapPlot.size / 2 : clientX - rect.left;
+  const py = clientY == null ? mapPlot.y + mapPlot.size / 2 : clientY - rect.top;
+  const cx = mapPlot.x + mapPlot.size / 2;
+  const cy = mapPlot.y + mapPlot.size / 2;
+  const worldX = (px - cx - mapView.offsetX) / before;
+  const worldZ = -(py - cy - mapView.offsetY) / before;
+  mapView.scale = after;
+  mapView.offsetX = px - cx - worldX * after;
+  mapView.offsetY = py - cy + worldZ * after;
+  scheduleMapDraw();
 }
 function showChunkMap(results) {
-  mapChunks=results.flatMap(r=>r.mapChunks||[]);
-  const dims=[...new Set(mapChunks.map(c=>c.dimension))].sort((a,b)=>a.localeCompare(b,"ja"));
+  mapChunks = results.flatMap(result => result.mapChunks || []);
+  mapChunksByDimension = new Map();
+  mapChunkLookup = new Map();
+  for (const chunk of mapChunks) {
+    if (!mapChunksByDimension.has(chunk.dimension)) mapChunksByDimension.set(chunk.dimension, []);
+    mapChunksByDimension.get(chunk.dimension).push(chunk);
+    mapChunkLookup.set(`${chunk.dimension}|${chunk.x}|${chunk.z}`, chunk);
+  }
+  const dimensions = [...mapChunksByDimension.keys()].sort((a, b) => a.localeCompare(b, "ja"));
   mapDimension.replaceChildren();
-  const all=document.createElement("option");all.value="all";all.textContent="すべてのディメンション";mapDimension.append(all);
-  for(const dim of dims){const option=document.createElement("option");option.value=dim;option.textContent=dim;mapDimension.append(option)}
+  for (const dimension of dimensions) {
+    const option = document.createElement("option");
+    option.value = dimension;
+    option.textContent = dimension;
+    mapDimension.append(option);
+  }
   document.getElementById("mapPanel").classList.remove("hidden");
-  requestAnimationFrame(()=>{resizeMapCanvas();fitChunkMap();});
+  requestAnimationFrame(() => {
+    resizeMapCanvas();
+    fitChunkMap();
+  });
 }
-mapDimension.addEventListener("change",fitChunkMap);
-document.getElementById("mapFit").addEventListener("click",fitChunkMap);
-document.getElementById("mapZoomIn").addEventListener("click",()=>setMapZoom(1.35));
-document.getElementById("mapZoomOut").addEventListener("click",()=>setMapZoom(1/1.35));
-mapCanvas.addEventListener("wheel",event=>{event.preventDefault();setMapZoom(event.deltaY<0?1.18:1/1.18,event.clientX,event.clientY);},{passive:false});
-mapCanvas.addEventListener("pointerdown",event=>{if(event.button!==0)return;mapDragging=true;mapLastPointer={x:event.clientX,y:event.clientY};mapCanvas.setPointerCapture(event.pointerId);mapCanvas.classList.add("dragging");});
-mapCanvas.addEventListener("pointermove",event=>{
-  const rect=mapCanvas.getBoundingClientRect();
-  if(mapDragging&&mapLastPointer){mapView.offsetX+=event.clientX-mapLastPointer.x;mapView.offsetY+=event.clientY-mapLastPointer.y;mapLastPointer={x:event.clientX,y:event.clientY};drawChunkMap();return;}
-  const chunks=visibleMapChunks();if(!chunks.length)return;
-  const wx=Math.floor((event.clientX-rect.left-mapView.offsetX)/mapView.scale), wz=Math.floor((event.clientY-rect.top-mapView.offsetY)/mapView.scale);
-  // A lookup map keeps hover feedback quick even for large worlds.
-  const chunk=mapChunkLookup.get(`${mapDimension.value}|${wx}|${wz}`)||mapChunkLookup.get(`all|${wx}|${wz}`);
-  if(chunk){mapTooltip.textContent=`${chunk.dimension} / チャンク X: ${chunk.x}, Z: ${chunk.z} / ${chunk.statusText}`;mapTooltip.style.left=`${Math.min(event.clientX-rect.left+14,rect.width-280)}px`;mapTooltip.style.top=`${Math.max(8,event.clientY-rect.top+14)}px`;mapTooltip.classList.remove("hidden");}else mapTooltip.classList.add("hidden");
+mapDimension.addEventListener("change", () => {
+  mapTooltip.classList.add("hidden");
+  fitChunkMap();
 });
-mapCanvas.addEventListener("pointerup",()=>{mapDragging=false;mapLastPointer=null;mapCanvas.classList.remove("dragging");});
-mapCanvas.addEventListener("pointercancel",()=>{mapDragging=false;mapLastPointer=null;mapCanvas.classList.remove("dragging");});
-mapCanvas.addEventListener("pointerleave",()=>{if(!mapDragging)mapTooltip.classList.add("hidden");});
-let mapChunkLookup=new Map();
-function rebuildMapLookup(){mapChunkLookup=new Map();for(const c of mapChunks){mapChunkLookup.set(`all|${c.x}|${c.z}`,c);mapChunkLookup.set(`${c.dimension}|${c.x}|${c.z}`,c);}}
-window.addEventListener("resize",()=>{if(!document.getElementById("mapPanel").classList.contains("hidden"))resizeMapCanvas();});
+document.getElementById("mapFit").addEventListener("click", fitChunkMap);
+document.getElementById("mapZoomIn").addEventListener("click", () => setMapZoom(1.35));
+document.getElementById("mapZoomOut").addEventListener("click", () => setMapZoom(1 / 1.35));
+mapCanvas.addEventListener("wheel", event => {
+  event.preventDefault();
+  setMapZoom(event.deltaY < 0 ? 1.18 : 1 / 1.18, event.clientX, event.clientY);
+}, {passive: false});
+mapCanvas.addEventListener("pointerdown", event => {
+  if (event.button !== 0) return;
+  mapDragging = true;
+  mapLastPointer = {x: event.clientX, y: event.clientY};
+  mapCanvas.setPointerCapture(event.pointerId);
+  mapCanvas.classList.add("dragging");
+});
+mapCanvas.addEventListener("pointermove", event => {
+  const rect = mapCanvas.getBoundingClientRect();
+  if (mapDragging && mapLastPointer) {
+    mapView.offsetX += event.clientX - mapLastPointer.x;
+    mapView.offsetY += event.clientY - mapLastPointer.y;
+    mapLastPointer = {x: event.clientX, y: event.clientY};
+    scheduleMapDraw();
+    return;
+  }
+  const selectedDimension = mapDimension.value;
+  if (!selectedDimension) {
+    mapTooltip.classList.add("hidden");
+    return;
+  }
+  const localX = event.clientX - rect.left;
+  const localY = event.clientY - rect.top;
+  if (localX < mapPlot.x || localX > mapPlot.x + mapPlot.size ||
+      localY < mapPlot.y || localY > mapPlot.y + mapPlot.size) {
+    mapTooltip.classList.add("hidden");
+    return;
+  }
+  const centerX = mapPlot.x + mapPlot.size / 2 + mapView.offsetX;
+  const centerY = mapPlot.y + mapPlot.size / 2 + mapView.offsetY;
+  const blockX = Math.floor(((localX - centerX) / mapView.scale) / 16) * 16;
+  const blockZ = Math.floor((-(localY - centerY) / mapView.scale) / 16) * 16;
+  const chunkX = Math.floor(blockX / 16);
+  const chunkZ = Math.floor(blockZ / 16);
+  const chunk = mapChunkLookup.get(`${selectedDimension}|${chunkX}|${chunkZ}`);
+  const statusLabel = !chunk ? "未生成" :
+    chunk.status === "full" ? "生成完了" :
+    chunk.status === "unknown" ? "Status不明" : "未生成";
+  mapTooltip.textContent = `${selectedDimension} / X: ${chunkX * 16}, Z: ${chunkZ * 16} / ${statusLabel}`;
+  mapTooltip.style.left = `${Math.max(8, Math.min(localX + 14, rect.width - 280))}px`;
+  mapTooltip.style.top = `${Math.max(8, localY + 14)}px`;
+  mapTooltip.classList.remove("hidden");
+});
+mapCanvas.addEventListener("pointerup", () => {
+  mapDragging = false;
+  mapLastPointer = null;
+  mapCanvas.classList.remove("dragging");
+});
+mapCanvas.addEventListener("pointercancel", () => {
+  mapDragging = false;
+  mapLastPointer = null;
+  mapCanvas.classList.remove("dragging");
+});
+mapCanvas.addEventListener("pointerleave", () => {
+  if (!mapDragging) mapTooltip.classList.add("hidden");
+});
+window.addEventListener("resize", () => {
+  if (!document.getElementById("mapPanel").classList.contains("hidden")) {
+    resizeMapCanvas();
+    fitChunkMap();
+  }
+});
 
 async function handleZipSelection() {
   const file=zipInput.files && zipInput.files[0];

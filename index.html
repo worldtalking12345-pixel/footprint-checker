@@ -92,19 +92,19 @@
 
     <section id="mapPanel" class="panel hidden">
       <div class="panel-heading">
-        <div><h2>チャンクマップ</h2><p class="muted">解析したチャンクの生成状態を地図上に表示します。</p></div>
+        <div><h2>チャンクマップ</h2><p class="muted">選択したディメンションを、ブロック座標の正方形マップで表示します。</p></div>
         <span class="step">STEP 3</span>
       </div>
       <div class="map-toolbar">
         <label for="mapDimension">ディメンション</label>
-        <select id="mapDimension"><option value="all">すべて</option></select>
+        <select id="mapDimension"></select>
         <button id="mapFit" class="secondary small-button" type="button">全体を表示</button>
         <button id="mapZoomIn" class="secondary small-button" type="button" aria-label="拡大">＋</button>
         <button id="mapZoomOut" class="secondary small-button" type="button" aria-label="縮小">－</button>
       </div>
-      <div class="map-legend"><span><i class="legend-swatch full"></i>生成完了</span><span><i class="legend-swatch incomplete"></i>生成途中</span><span><i class="legend-swatch unknown"></i>Status不明</span></div>
+      <div class="map-legend"><span><i class="legend-swatch full"></i>生成完了</span><span><i class="legend-swatch incomplete"></i>未生成</span><span><i class="legend-swatch unknown"></i>Status不明</span></div>
       <div class="map-wrap"><canvas id="chunkMap" aria-label="チャンク生成状況マップ"></canvas><div id="mapTooltip" class="map-tooltip hidden"></div></div>
-      <p id="mapInfo" class="small muted">マウスホイールで拡大・縮小、左ドラッグで移動できます。</p>
+      <p id="mapInfo" class="small muted">ブロック座標で表示します。マウスホイールで拡大・縮小、左ドラッグで移動できます。</p>
     </section>
 
     <section id="filesPanel" class="panel hidden">
