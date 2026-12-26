@@ -406,15 +406,16 @@ async function startAnalysis() {
 }
 
 
-// Canvas chunk map: square, bounded world view centered on block coordinate (0, 0).
+// Canvas chunk map: bounded square world view with per-region raster caches.
 const mapCanvas = document.getElementById("chunkMap");
-const mapCtx = mapCanvas.getContext("2d");
+const mapCtx = mapCanvas.getContext("2d", { alpha: false });
 const mapWrap = mapCanvas.parentElement;
 const mapTooltip = document.getElementById("mapTooltip");
 const mapDimension = document.getElementById("mapDimension");
 let mapChunks = [];
 let mapChunksByDimension = new Map();
 let mapChunkLookup = new Map();
+let mapTilesByDimension = new Map();
 let mapView = {scale: 1, offsetX: 0, offsetY: 0}; // pixels per block
 let mapRadiusChunks = 10;
 let mapPlot = {x: 58, y: 18, size: 300};
@@ -433,9 +434,32 @@ function visibleMapChunks() {
 function calculateMapRadius(chunks) {
   let farthestDistance = 0;
   for (const chunk of chunks) {
-    farthestDistance = Math.max(farthestDistance, Math.hypot(chunk.x, chunk.z));
+    farthestDistance = Math.max(farthestDistance, Math.max(Math.abs(chunk.x), Math.abs(chunk.z)));
   }
   return Math.min(MAX_CHUNK_RADIUS, Math.ceil(farthestDistance) + 10);
+}
+function buildDimensionTileCache() {
+  mapTilesByDimension = new Map();
+  for (const [dimension, chunks] of mapChunksByDimension) {
+    const tiles = new Map();
+    for (const chunk of chunks) {
+      if (chunk.status !== "full" && chunk.status !== "unknown") continue;
+      const rx = Math.floor(chunk.x / 32), rz = Math.floor(chunk.z / 32);
+      const key = `${rx},${rz}`;
+      let tile = tiles.get(key);
+      if (!tile) {
+        const canvas = document.createElement("canvas");
+        canvas.width = 32; canvas.height = 32;
+        tile = {canvas, ctx: canvas.getContext("2d"), rx, rz};
+        tiles.set(key, tile);
+      }
+      const localX = ((chunk.x % 32) + 32) % 32;
+      const localZ = ((chunk.z % 32) + 32) % 32;
+      tile.ctx.fillStyle = chunk.status === "full" ? "#08cf4b" : "#f59e0b";
+      tile.ctx.fillRect(localX, 31 - localZ, 1, 1);
+    }
+    mapTilesByDimension.set(dimension, [...tiles.values()]);
+  }
 }
 function scheduleMapDraw() {
   if (mapDrawPending) return;
@@ -459,13 +483,17 @@ function updateMapPlot() {
 function resizeMapCanvas() {
   if (!mapCanvas || mapWrap.clientWidth === 0) return;
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  mapCssWidth = Math.max(320, mapWrap.clientWidth);
+  const maxSize = Math.max(240, Math.floor(window.innerHeight * 0.62));
+  const displaySize = Math.min(mapWrap.clientWidth, maxSize);
+  mapCssWidth = Math.max(240, Math.floor(displaySize));
   mapCssHeight = mapCssWidth;
+  mapCanvas.style.width = `${mapCssWidth}px`;
   mapCanvas.style.height = `${mapCssHeight}px`;
   mapCanvas.width = Math.round(mapCssWidth * dpr);
   mapCanvas.height = Math.round(mapCssHeight * dpr);
   mapCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
   updateMapPlot();
+  clampMapView();
   drawChunkMap();
 }
 function blockToScreen(blockX, blockZ) {
@@ -474,12 +502,28 @@ function blockToScreen(blockX, blockZ) {
     y: mapPlot.y + mapPlot.size / 2 - blockZ * mapView.scale + mapView.offsetY
   };
 }
+function minimumMapScale() {
+  return mapPlot.size / (mapRadiusChunks * 32);
+}
+function clampMapView() {
+  const minScale = minimumMapScale();
+  mapView.scale = Math.max(minScale, Math.min(80, mapView.scale));
+  const halfVisible = mapPlot.size / (2 * mapView.scale);
+  const halfWorld = mapRadiusChunks * 16;
+  const maxCenter = Math.max(0, halfWorld - halfVisible);
+  // World center in block coordinates is (-offsetX/scale, offsetY/scale).
+  const centerX = Math.max(-maxCenter, Math.min(maxCenter, -mapView.offsetX / mapView.scale));
+  const centerZ = Math.max(-maxCenter, Math.min(maxCenter, mapView.offsetY / mapView.scale));
+  mapView.offsetX = -centerX * mapView.scale;
+  mapView.offsetY = centerZ * mapView.scale;
+}
 function fitChunkMap() {
   const chunks = visibleMapChunks();
   mapRadiusChunks = calculateMapRadius(chunks);
   mapView.offsetX = 0;
   mapView.offsetY = 0;
-  mapView.scale = mapPlot.size / (mapRadiusChunks * 32);
+  mapView.scale = minimumMapScale();
+  clampMapView();
   drawChunkMap();
 }
 function niceTickStep(maxAbsBlock) {
@@ -498,38 +542,31 @@ function drawChunkMap() {
   mapCtx.fillRect(0, 0, mapCssWidth, mapCssHeight);
 
   const plot = mapPlot;
-  const chunks = visibleMapChunks();
   const centerX = plot.x + plot.size / 2 + mapView.offsetX;
   const centerY = plot.y + plot.size / 2 + mapView.offsetY;
-  const radiusBlocks = mapRadiusChunks * 16;
-  const extent = radiusBlocks * 2;
-  const topLeftX = centerX - radiusBlocks * mapView.scale;
-  const topLeftY = centerY - radiusBlocks * mapView.scale;
+  const halfWorld = mapRadiusChunks * 16;
+  const worldTopLeft = blockToScreen(-halfWorld, halfWorld);
+  const worldSize = halfWorld * 2 * mapView.scale;
 
   mapCtx.save();
   mapCtx.beginPath();
   mapCtx.rect(plot.x, plot.y, plot.size, plot.size);
   mapCtx.clip();
-
-  // The entire square starts as ungenerated (gray). Only known states are overpainted.
   mapCtx.fillStyle = "#bdbdbd";
-  mapCtx.fillRect(topLeftX, topLeftY, extent * mapView.scale, extent * mapView.scale);
+  mapCtx.fillRect(worldTopLeft.x, worldTopLeft.y, worldSize, worldSize);
 
-  const cellSize = 16 * mapView.scale;
-  for (const chunk of chunks) {
-    if (chunk.status !== "full" && chunk.status !== "unknown") continue;
-    if (Math.abs(chunk.x) > mapRadiusChunks || Math.abs(chunk.z) > mapRadiusChunks) continue;
-    const p = blockToScreen(chunk.x * 16, chunk.z * 16);
-    if (p.x + cellSize < plot.x || p.x > plot.x + plot.size ||
-        p.y - cellSize > plot.y + plot.size || p.y < plot.y) continue;
-    mapCtx.fillStyle = chunk.status === "full" ? "#08cf4b" : "#f59e0b";
-    // Chunk Z increases northward, so the cell extends upward on screen.
-    mapCtx.fillRect(Math.floor(p.x), Math.floor(p.y - cellSize),
-                    Math.max(1, Math.ceil(cellSize)), Math.max(1, Math.ceil(cellSize)));
+  // Cached 32x32-pixel region tiles avoid scanning every chunk on each pan/zoom frame.
+  const tiles = mapTilesByDimension.get(mapDimension.value) || [];
+  const tileSize = 512 * mapView.scale;
+  for (const tile of tiles) {
+    const p = blockToScreen(tile.rx * 512, tile.rz * 512);
+    if (p.x + tileSize < plot.x || p.x > plot.x + plot.size ||
+        p.y > plot.y + plot.size || p.y - tileSize < plot.y) continue;
+    mapCtx.imageSmoothingEnabled = false;
+    mapCtx.drawImage(tile.canvas, p.x, p.y - tileSize, tileSize, tileSize);
   }
   mapCtx.restore();
 
-  // Square frame and X/Z block-coordinate rulers.
   mapCtx.strokeStyle = "#202820";
   mapCtx.lineWidth = 2;
   mapCtx.strokeRect(plot.x, plot.y, plot.size, plot.size);
@@ -538,46 +575,35 @@ function drawChunkMap() {
   mapCtx.textAlign = "center";
   mapCtx.textBaseline = "top";
 
-  const visibleHalfRange = Math.min(radiusBlocks, plot.size / (2 * mapView.scale));
+  const visibleHalfRange = Math.min(halfWorld, plot.size / (2 * mapView.scale));
   const tickStep = niceTickStep(visibleHalfRange);
-  const firstTick = Math.ceil(-radiusBlocks / tickStep) * tickStep;
-  for (let value = firstTick; value <= radiusBlocks; value += tickStep) {
+  const firstTick = Math.ceil(-halfWorld / tickStep) * tickStep;
+  for (let value = firstTick; value <= halfWorld; value += tickStep) {
     const x = centerX + value * mapView.scale;
     const y = centerY - value * mapView.scale;
     if (x >= plot.x && x <= plot.x + plot.size) {
-      mapCtx.beginPath();
-      mapCtx.moveTo(x, plot.y + plot.size);
-      mapCtx.lineTo(x, plot.y + plot.size + 5);
-      mapCtx.stroke();
+      mapCtx.beginPath(); mapCtx.moveTo(x, plot.y + plot.size);
+      mapCtx.lineTo(x, plot.y + plot.size + 5); mapCtx.stroke();
       mapCtx.fillText(value.toLocaleString("ja-JP"), x, plot.y + plot.size + 8);
     }
     if (y >= plot.y && y <= plot.y + plot.size) {
-      mapCtx.beginPath();
-      mapCtx.moveTo(plot.x + plot.size, y);
-      mapCtx.lineTo(plot.x + plot.size + 5, y);
-      mapCtx.stroke();
-      mapCtx.textAlign = "left";
-      mapCtx.textBaseline = "middle";
+      mapCtx.beginPath(); mapCtx.moveTo(plot.x + plot.size, y);
+      mapCtx.lineTo(plot.x + plot.size + 5, y); mapCtx.stroke();
+      mapCtx.textAlign = "left"; mapCtx.textBaseline = "middle";
       mapCtx.fillText(value.toLocaleString("ja-JP"), plot.x + plot.size + 9, y);
-      mapCtx.textAlign = "center";
-      mapCtx.textBaseline = "top";
+      mapCtx.textAlign = "center"; mapCtx.textBaseline = "top";
     }
   }
   mapCtx.font = "bold 12px system-ui, sans-serif";
   mapCtx.textAlign = "center";
   mapCtx.fillText("X", plot.x + plot.size / 2, mapCssHeight - 14);
-  mapCtx.save();
-  mapCtx.translate(mapCssWidth - 12, plot.y + plot.size / 2);
-  mapCtx.rotate(-Math.PI / 2);
-  mapCtx.fillText("Z", 0, 0);
-  mapCtx.restore();
-
+  mapCtx.save(); mapCtx.translate(mapCssWidth - 12, plot.y + plot.size / 2);
+  mapCtx.rotate(-Math.PI / 2); mapCtx.fillText("Z", 0, 0); mapCtx.restore();
   document.getElementById("mapInfo").textContent =
-    `表示範囲：中心から約${radiusBlocks.toLocaleString("ja-JP")}ブロック（正方形） · 緑：生成完了 / 橙：Status不明 / 灰：未生成`;
+    `表示範囲：中心から約${halfWorld.toLocaleString("ja-JP")}ブロック（正方形） · 緑：生成完了 / 橙：Status不明 / 灰：未生成`;
 }
 function setMapZoom(factor, clientX = null, clientY = null) {
   const before = mapView.scale;
-  const after = Math.max(0.00001, Math.min(80, before * factor));
   const rect = mapCanvas.getBoundingClientRect();
   const px = clientX == null ? mapPlot.x + mapPlot.size / 2 : clientX - rect.left;
   const py = clientY == null ? mapPlot.y + mapPlot.size / 2 : clientY - rect.top;
@@ -585,9 +611,12 @@ function setMapZoom(factor, clientX = null, clientY = null) {
   const cy = mapPlot.y + mapPlot.size / 2;
   const worldX = (px - cx - mapView.offsetX) / before;
   const worldZ = -(py - cy - mapView.offsetY) / before;
+  mapView.scale = before * factor;
+  const after = Math.max(minimumMapScale(), Math.min(80, mapView.scale));
   mapView.scale = after;
   mapView.offsetX = px - cx - worldX * after;
   mapView.offsetY = py - cy + worldZ * after;
+  clampMapView();
   scheduleMapDraw();
 }
 function showChunkMap(results) {
@@ -599,37 +628,29 @@ function showChunkMap(results) {
     mapChunksByDimension.get(chunk.dimension).push(chunk);
     mapChunkLookup.set(`${chunk.dimension}|${chunk.x}|${chunk.z}`, chunk);
   }
+  buildDimensionTileCache();
   const dimensions = [...mapChunksByDimension.keys()].sort((a, b) => a.localeCompare(b, "ja"));
   mapDimension.replaceChildren();
   for (const dimension of dimensions) {
-    const option = document.createElement("option");
-    option.value = dimension;
-    option.textContent = dimension;
-    mapDimension.append(option);
+    const option = document.createElement("option"); option.value = dimension;
+    option.textContent = dimension; mapDimension.append(option);
   }
   document.getElementById("mapPanel").classList.remove("hidden");
-  requestAnimationFrame(() => {
-    resizeMapCanvas();
-    fitChunkMap();
-  });
+  requestAnimationFrame(() => { resizeMapCanvas(); fitChunkMap(); });
 }
 mapDimension.addEventListener("change", () => {
-  mapTooltip.classList.add("hidden");
-  fitChunkMap();
+  mapTooltip.classList.add("hidden"); fitChunkMap();
 });
 document.getElementById("mapFit").addEventListener("click", fitChunkMap);
 document.getElementById("mapZoomIn").addEventListener("click", () => setMapZoom(1.35));
 document.getElementById("mapZoomOut").addEventListener("click", () => setMapZoom(1 / 1.35));
 mapCanvas.addEventListener("wheel", event => {
-  event.preventDefault();
-  setMapZoom(event.deltaY < 0 ? 1.18 : 1 / 1.18, event.clientX, event.clientY);
+  event.preventDefault(); setMapZoom(event.deltaY < 0 ? 1.18 : 1 / 1.18, event.clientX, event.clientY);
 }, {passive: false});
 mapCanvas.addEventListener("pointerdown", event => {
   if (event.button !== 0) return;
-  mapDragging = true;
-  mapLastPointer = {x: event.clientX, y: event.clientY};
-  mapCanvas.setPointerCapture(event.pointerId);
-  mapCanvas.classList.add("dragging");
+  mapDragging = true; mapLastPointer = {x: event.clientX, y: event.clientY};
+  mapCanvas.setPointerCapture(event.pointerId); mapCanvas.classList.add("dragging");
 });
 mapCanvas.addEventListener("pointermove", event => {
   const rect = mapCanvas.getBoundingClientRect();
@@ -637,53 +658,37 @@ mapCanvas.addEventListener("pointermove", event => {
     mapView.offsetX += event.clientX - mapLastPointer.x;
     mapView.offsetY += event.clientY - mapLastPointer.y;
     mapLastPointer = {x: event.clientX, y: event.clientY};
-    scheduleMapDraw();
-    return;
+    clampMapView(); scheduleMapDraw(); return;
   }
   const selectedDimension = mapDimension.value;
-  if (!selectedDimension) {
-    mapTooltip.classList.add("hidden");
-    return;
-  }
-  const localX = event.clientX - rect.left;
-  const localY = event.clientY - rect.top;
+  if (!selectedDimension) { mapTooltip.classList.add("hidden"); return; }
+  const localX = event.clientX - rect.left, localY = event.clientY - rect.top;
   if (localX < mapPlot.x || localX > mapPlot.x + mapPlot.size ||
       localY < mapPlot.y || localY > mapPlot.y + mapPlot.size) {
-    mapTooltip.classList.add("hidden");
-    return;
+    mapTooltip.classList.add("hidden"); return;
   }
   const centerX = mapPlot.x + mapPlot.size / 2 + mapView.offsetX;
   const centerY = mapPlot.y + mapPlot.size / 2 + mapView.offsetY;
   const blockX = Math.floor(((localX - centerX) / mapView.scale) / 16) * 16;
   const blockZ = Math.floor((-(localY - centerY) / mapView.scale) / 16) * 16;
-  const chunkX = Math.floor(blockX / 16);
-  const chunkZ = Math.floor(blockZ / 16);
+  const chunkX = Math.floor(blockX / 16), chunkZ = Math.floor(blockZ / 16);
   const chunk = mapChunkLookup.get(`${selectedDimension}|${chunkX}|${chunkZ}`);
-  const statusLabel = !chunk ? "未生成" :
-    chunk.status === "full" ? "生成完了" :
-    chunk.status === "unknown" ? "Status不明" : "未生成";
+  const statusLabel = !chunk ? "未生成" : chunk.status === "full" ? "生成完了" : chunk.status === "unknown" ? "Status不明" : "未生成";
   mapTooltip.textContent = `${selectedDimension} / X: ${chunkX * 16}, Z: ${chunkZ * 16} / ${statusLabel}`;
   mapTooltip.style.left = `${Math.max(8, Math.min(localX + 14, rect.width - 280))}px`;
   mapTooltip.style.top = `${Math.max(8, localY + 14)}px`;
   mapTooltip.classList.remove("hidden");
 });
 mapCanvas.addEventListener("pointerup", () => {
-  mapDragging = false;
-  mapLastPointer = null;
-  mapCanvas.classList.remove("dragging");
+  mapDragging = false; mapLastPointer = null; mapCanvas.classList.remove("dragging");
 });
 mapCanvas.addEventListener("pointercancel", () => {
-  mapDragging = false;
-  mapLastPointer = null;
-  mapCanvas.classList.remove("dragging");
+  mapDragging = false; mapLastPointer = null; mapCanvas.classList.remove("dragging");
 });
-mapCanvas.addEventListener("pointerleave", () => {
-  if (!mapDragging) mapTooltip.classList.add("hidden");
-});
+mapCanvas.addEventListener("pointerleave", () => { if (!mapDragging) mapTooltip.classList.add("hidden"); });
 window.addEventListener("resize", () => {
   if (!document.getElementById("mapPanel").classList.contains("hidden")) {
-    resizeMapCanvas();
-    fitChunkMap();
+    resizeMapCanvas(); clampMapView(); drawChunkMap();
   }
 });
 
@@ -699,7 +704,7 @@ async function handleZipSelection() {
     discoveredFiles=entries.map(classifyEntry).filter(Boolean);
     selectedWorldName=file.name.replace(/\.zip$/i,"");
     lastAnalysis=null;
-    mapChunks=[]; mapChunkLookup.clear(); document.getElementById("mapPanel").classList.add("hidden");
+    mapChunks=[]; mapChunkLookup.clear(); mapTilesByDimension.clear(); mapChunksByDimension.clear(); document.getElementById("mapPanel").classList.add("hidden");
     document.getElementById("analysisSummary").classList.add("hidden");
     document.getElementById("analysisProgressWrap").classList.add("hidden");
     document.getElementById("analysisProgress").value=0;
