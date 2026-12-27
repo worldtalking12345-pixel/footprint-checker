@@ -440,33 +440,45 @@ function calculateMapRadius(chunks) {
 }
 function buildDimensionTileCache() {
   mapTilesByDimension = new Map();
+  const REGIONS_PER_SUPERTILE = 4;
+  const REGION_PIXELS = 32;
+  const SUPERTILE_PIXELS = REGIONS_PER_SUPERTILE * REGION_PIXELS;
   for (const [dimension, chunks] of mapChunksByDimension) {
-    // Sparse spatial index: X columns -> sorted Z rows -> raster tile.
-    // This avoids scanning every region tile on every animation frame.
+    // Combine 4x4 neighboring region rasters into one 128x128 supertile.
+    // Fewer drawImage calls are needed during pan/zoom, especially in dense worlds.
     const columns = new Map();
     for (const chunk of chunks) {
       if (chunk.status !== "full" && chunk.status !== "unknown") continue;
       const rx = Math.floor(chunk.x / 32), rz = Math.floor(chunk.z / 32);
-      let rows = columns.get(rx);
-      if (!rows) columns.set(rx, rows = new Map());
-      let tile = rows.get(rz);
+      const mx = Math.floor(rx / REGIONS_PER_SUPERTILE);
+      const mz = Math.floor(rz / REGIONS_PER_SUPERTILE);
+      let rows = columns.get(mx);
+      if (!rows) columns.set(mx, rows = new Map());
+      let tile = rows.get(mz);
       if (!tile) {
         const canvas = document.createElement("canvas");
-        canvas.width = 32; canvas.height = 32;
-        tile = {canvas, ctx: canvas.getContext("2d"), rx, rz};
-        rows.set(rz, tile);
+        canvas.width = SUPERTILE_PIXELS;
+        canvas.height = SUPERTILE_PIXELS;
+        tile = {canvas, ctx: canvas.getContext("2d"), mx, mz};
+        rows.set(mz, tile);
       }
+      const localRx = ((rx % REGIONS_PER_SUPERTILE) + REGIONS_PER_SUPERTILE) % REGIONS_PER_SUPERTILE;
+      const localRz = ((rz % REGIONS_PER_SUPERTILE) + REGIONS_PER_SUPERTILE) % REGIONS_PER_SUPERTILE;
       const localX = ((chunk.x % 32) + 32) % 32;
       const localZ = ((chunk.z % 32) + 32) % 32;
       tile.ctx.fillStyle = chunk.status === "full" ? "#08cf4b" : "#f59e0b";
-      tile.ctx.fillRect(localX, 31 - localZ, 1, 1);
+      tile.ctx.fillRect(
+        localRx * REGION_PIXELS + localX,
+        (REGIONS_PER_SUPERTILE - 1 - localRz) * REGION_PIXELS + (31 - localZ),
+        1, 1
+      );
     }
     const rowsByX = new Map();
-    for (const [rx, rows] of columns) {
-      rowsByX.set(rx, { rzValues: [...rows.keys()].sort((a, b) => a - b), tiles: rows });
+    for (const [mx, rows] of columns) {
+      rowsByX.set(mx, { mzValues: [...rows.keys()].sort((a, b) => a - b), tiles: rows });
     }
     mapTilesByDimension.set(dimension, {
-      rxValues: [...columns.keys()].sort((a, b) => a - b),
+      mxValues: [...columns.keys()].sort((a, b) => a - b),
       rowsByX
     });
   }
@@ -583,24 +595,25 @@ function drawChunkMap() {
     const worldRight = (plot.x + plot.size - centerX) / scale;
     const worldBottom = -(plot.y + plot.size - centerY) / scale;
     const worldTop = -(plot.y - centerY) / scale;
-    const minRx = Math.floor(worldLeft / 512);
-    const maxRx = Math.floor(worldRight / 512);
-    const minRz = Math.floor(worldBottom / 512);
-    const maxRz = Math.floor(worldTop / 512);
-    const firstX = lowerBoundNumber(tileIndex.rxValues, minRx);
+    const SUPER_BLOCKS = 2048; // 4x4 region files, each 512 blocks wide.
+    const minMx = Math.floor(worldLeft / SUPER_BLOCKS);
+    const maxMx = Math.floor(worldRight / SUPER_BLOCKS);
+    const minMz = Math.floor(worldBottom / SUPER_BLOCKS);
+    const maxMz = Math.floor(worldTop / SUPER_BLOCKS);
+    const firstX = lowerBoundNumber(tileIndex.mxValues, minMx);
     mapCtx.imageSmoothingEnabled = false;
-    for (let xi = firstX; xi < tileIndex.rxValues.length; xi++) {
-      const rx = tileIndex.rxValues[xi];
-      if (rx > maxRx) break;
-      const column = tileIndex.rowsByX.get(rx);
-      const firstZ = lowerBoundNumber(column.rzValues, minRz);
-      for (let zi = firstZ; zi < column.rzValues.length; zi++) {
-        const rz = column.rzValues[zi];
-        if (rz > maxRz) break;
-        const tile = column.tiles.get(rz);
-        // Canvas Y grows downward; the tile's top edge is at the high-Z edge.
-        const topLeft = blockToScreen(rx * 512, (rz + 1) * 512);
-        const tileSize = 512 * scale;
+    for (let xi = firstX; xi < tileIndex.mxValues.length; xi++) {
+      const mx = tileIndex.mxValues[xi];
+      if (mx > maxMx) break;
+      const column = tileIndex.rowsByX.get(mx);
+      const firstZ = lowerBoundNumber(column.mzValues, minMz);
+      for (let zi = firstZ; zi < column.mzValues.length; zi++) {
+        const mz = column.mzValues[zi];
+        if (mz > maxMz) break;
+        const tile = column.tiles.get(mz);
+        // Canvas Y grows downward; the supertile's top edge is at its high-Z edge.
+        const topLeft = blockToScreen(mx * SUPER_BLOCKS, (mz + 1) * SUPER_BLOCKS);
+        const tileSize = SUPER_BLOCKS * scale;
         mapCtx.drawImage(tile.canvas, topLeft.x, topLeft.y, tileSize, tileSize);
       }
     }
@@ -682,8 +695,6 @@ mapDimension.addEventListener("change", () => {
   mapTooltip.classList.add("hidden"); fitChunkMap();
 });
 document.getElementById("mapFit").addEventListener("click", fitChunkMap);
-document.getElementById("mapZoomIn").addEventListener("click", () => setMapZoom(1.35));
-document.getElementById("mapZoomOut").addEventListener("click", () => setMapZoom(1 / 1.35));
 mapCanvas.addEventListener("wheel", event => {
   event.preventDefault(); setMapZoom(event.deltaY < 0 ? 1.18 : 1 / 1.18, event.clientX, event.clientY);
 }, {passive: false});
