@@ -176,38 +176,138 @@ function readNbtString(view, offset) {
   const end = skipBytes(view, start, length);
   return { value: new TextDecoder("utf-8").decode(new Uint8Array(view.buffer, view.byteOffset + start, length)), next: end };
 }
-function readChunkNbtInfo(buffer) {
-  const view = new DataView(buffer);
-  if (view.byteLength < 4 || view.getUint8(0) !== 10) throw new Error("NBTルートがCompoundではありません");
-  let cursor = readU16(view, 1) + 3; // root compound name
-  cursor = skipBytes(view, 3, readU16(view, 1));
-  let status = null, dataVersion = null, xPos = null, zPos = null;
-  let tagCount = 0;
-  while (cursor < view.byteLength) {
-    const type = view.getUint8(cursor++);
-    if (type === 0) break;
-    const named = readNbtString(view, cursor);
-    const name = named.value;
-    cursor = named.next;
-    if (type === 8 && (name === "Status" || name === "status")) {
-      const value = readNbtString(view, cursor);
-      status = value.value;
-      cursor = value.next;
-    } else if (type === 3 && name === "DataVersion") {
-      dataVersion = readI32(view, cursor);
-      cursor += 4;
-    } else if (type === 3 && name === "xPos") {
-      xPos = readI32(view, cursor);
-      cursor += 4;
-    } else if (type === 3 && name === "zPos") {
-      zPos = readI32(view, cursor);
-      cursor += 4;
-    } else {
-      cursor = skipNbtPayload(type, view, cursor);
+function parseNbtPayload(type, view, offset, depth = 0) {
+  if (depth > 64) throw new Error("NBTの入れ子が深すぎます");
+  switch (type) {
+    case 1: return {value:view.getInt8(offset),next:skipBytes(view,offset,1)};
+    case 2: return {value:view.getInt16(offset,false),next:skipBytes(view,offset,2)};
+    case 3: return {value:readI32(view,offset),next:skipBytes(view,offset,4)};
+    case 4: return {value:view.getBigInt64(offset,false),next:skipBytes(view,offset,8)};
+    case 5: return {value:view.getFloat32(offset,false),next:skipBytes(view,offset,4)};
+    case 6: return {value:view.getFloat64(offset,false),next:skipBytes(view,offset,8)};
+    case 7: {
+      const length=readI32(view,offset); if(length<0)throw new Error("NBT ByteArrayの長さが不正です");
+      const start=offset+4,end=skipBytes(view,start,length);
+      return {value:new Uint8Array(view.buffer,view.byteOffset+start,length),next:end};
     }
-    if (++tagCount > 100000) throw new Error("NBTタグ数が多すぎます");
+    case 8: { const item=readNbtString(view,offset); return {value:item.value,next:item.next}; }
+    case 9: {
+      if(offset+5>view.byteLength)throw new Error("NBT Listが途中で終わっています");
+      const childType=view.getUint8(offset),length=readI32(view,offset+1);
+      if(length<0||length>2000000)throw new Error("NBT Listの要素数が不正です");
+      let cursor=offset+5; const values=new Array(length);
+      for(let i=0;i<length;i++){const item=parseNbtPayload(childType,view,cursor,depth+1);values[i]=item.value;cursor=item.next;}
+      return {value:values,next:cursor};
+    }
+    case 10: {
+      const value=Object.create(null); let cursor=offset,count=0;
+      while(true){
+        if(cursor>=view.byteLength)throw new Error("NBT Compoundが閉じられていません");
+        const childType=view.getUint8(cursor++); if(childType===0)break;
+        const named=readNbtString(view,cursor); cursor=named.next;
+        const item=parseNbtPayload(childType,view,cursor,depth+1); value[named.value]=item.value; cursor=item.next;
+        if(++count>100000)throw new Error("NBT Compoundの要素数が多すぎます");
+      }
+      return {value,next:cursor};
+    }
+    case 11: {
+      const length=readI32(view,offset);if(length<0||length>20000000)throw new Error("NBT IntArrayの長さが不正です");
+      const start=offset+4,end=skipBytes(view,start,length*4),value=new Int32Array(length);
+      for(let i=0;i<length;i++)value[i]=view.getInt32(start+i*4,false);
+      return {value,next:end};
+    }
+    case 12: {
+      const length=readI32(view,offset);if(length<0||length>20000000)throw new Error("NBT LongArrayの長さが不正です");
+      const start=offset+4,end=skipBytes(view,start,length*8),value=new BigInt64Array(length);
+      for(let i=0;i<length;i++)value[i]=view.getBigInt64(start+i*8,false);
+      return {value,next:end};
+    }
+    default: throw new Error(`未対応のNBTタグ型です: ${type}`);
   }
-  return {status, dataVersion, xPos, zPos};
+}
+function parseNbtRoot(buffer) {
+  const view=new DataView(buffer);
+  if(view.byteLength<4||view.getUint8(0)!==10)throw new Error("NBTルートがCompoundではありません");
+  const rootName=readNbtString(view,1);
+  return parseNbtPayload(10,view,rootName.next).value;
+}
+function readChunkNbtInfo(root) {
+  const data=root.Level||root;
+  const status=data.Status??data.status??root.Status??null;
+  return {
+    status:typeof status==="string"?status:null,
+    dataVersion:Number.isInteger(root.DataVersion)?root.DataVersion:null,
+    xPos:Number.isInteger(data.xPos)?data.xPos:null,
+    zPos:Number.isInteger(data.zPos)?data.zPos:null
+  };
+}
+const MARKER_TYPES = {
+  nether_portal:{label:"ネザーポータル",color:"#a855f7",shape:"diamond"},
+  end_portal:{label:"エンドポータル",color:"#263238",shape:"ring"},
+  beacon:{label:"ビーコン",color:"#06b6d4",shape:"square"},
+  lodestone:{label:"ロードストーン",color:"#d97706",shape:"circle"}
+};
+function addMarker(target, dimension, type, x, y, z) {
+  if(!MARKER_TYPES[type]||![x,y,z].every(Number.isFinite))return;
+  target.push({dimension,type,x:Math.trunc(x),y:Math.trunc(y),z:Math.trunc(z)});
+}
+function collectRegionMarkers(root, dimension, chunkX, chunkZ, target) {
+  const data=root.Level||root;
+  const blockEntities=data.block_entities||data.TileEntities||[];
+  for(const entity of blockEntities){
+    const id=entity.id||entity.Id;
+    if(id==="minecraft:beacon"||id==="Beacon")addMarker(target,dimension,"beacon",entity.x,entity.y,entity.z);
+  }
+  const sections=data.sections||data.Sections||[];
+  for(const section of sections){
+    const states=section.block_states||section.BlockStates;
+    if(!states)continue;
+    const palette=states.palette||states.Palette;
+    if(!Array.isArray(palette)||!palette.length)continue;
+    const paletteTypes=palette.map(entry=>{
+      const name=entry.Name||entry.name||"";
+      if(name==="minecraft:end_portal")return "end_portal";
+      if(name==="minecraft:lodestone")return "lodestone";
+      if(name==="minecraft:nether_portal")return "nether_portal";
+      if(name==="minecraft:beacon")return "beacon";
+      return null;
+    });
+    if(!paletteTypes.some(Boolean))continue;
+    const sectionY=Number(section.Y??section.y??0);
+    const packed=states.data||states.Data;
+    if(!packed||palette.length===1){
+      const type=paletteTypes[0]; if(!type)continue;
+      for(let i=0;i<4096;i++)addMarker(target,dimension,type,chunkX*16+(i&15),sectionY*16+((i>>8)&15),chunkZ*16+((i>>4)&15));
+      continue;
+    }
+    const bits=Math.max(4,Math.ceil(Math.log2(palette.length)));
+    const perLong=Math.floor(64/bits),mask=(1n<<BigInt(bits))-1n;
+    for(let i=0;i<4096;i++){
+      const wordIndex=Math.floor(i/perLong); if(wordIndex>=packed.length)break;
+      const word=BigInt.asUintN(64,packed[wordIndex]);
+      const paletteIndex=Number((word>>BigInt((i%perLong)*bits))&mask);
+      const type=paletteTypes[paletteIndex]; if(!type)continue;
+      addMarker(target,dimension,type,chunkX*16+(i&15),sectionY*16+((i>>8)&15),chunkZ*16+((i>>4)&15));
+    }
+  }
+}
+function collectPoiMarkers(root, dimension, target) {
+  const visited=new Set();
+  function walk(value,depth=0){
+    if(!value||typeof value!=="object"||depth>32||visited.has(value))return;
+    visited.add(value);
+    if(!ArrayBuffer.isView(value)&&!Array.isArray(value)){
+      const type=String(value.type||value.Type||"").replace(/^minecraft:/,"");
+      const pos=value.pos||value.Pos;
+      if((type==="nether_portal"||type==="lodestone")&&pos&&pos.length>=3){
+        addMarker(target,dimension,type,Number(pos[0]),Number(pos[1]),Number(pos[2]));
+      }
+      for(const child of Object.values(value))walk(child,depth+1);
+    }else if(Array.isArray(value)){
+      for(const child of value)walk(child,depth+1);
+    }
+  }
+  walk(root);
 }
 
 async function decompressChunk(bytes, compression) {
@@ -242,7 +342,7 @@ async function parseRegionFile(file) {
     path:file.path, name:file.name, dimensionLabel:file.dimensionLabel,
     chunkCount:0, fullCount:0, incompleteCount:0, unknownCount:0,
     errorCount:0, unsupportedCount:0, statuses:new Map(), dataVersions:new Map(),
-    errorReasons:new Map(), errorExamples:[], errors:[], mapChunks:[]
+    errorReasons:new Map(), errorExamples:[], errors:[], mapChunks:[], markers:[], markerErrors:0
   };
   if (view.byteLength < 8192) {
     result.errorCount++;
@@ -285,7 +385,8 @@ async function parseRegionFile(file) {
         compressed = new Uint8Array(arrayBuffer, position + 5, length - 1);
       }
       const nbtBuffer = await decompressChunk(compressed, compression);
-      const info = readChunkNbtInfo(nbtBuffer);
+      const nbtRoot = parseNbtRoot(nbtBuffer);
+      const info = readChunkNbtInfo(nbtRoot);
       if (info.dataVersion !== null) addCount(result.dataVersions, String(info.dataVersion));
       const chunkX = Number.isInteger(info.xPos) ? info.xPos : regionX * 32 + localX;
       const chunkZ = Number.isInteger(info.zPos) ? info.zPos : regionZ * 32 + localZ;
@@ -299,6 +400,8 @@ async function parseRegionFile(file) {
         else { result.incompleteCount++; mapStatus = "incomplete"; }
       }
       result.mapChunks.push({x:chunkX,z:chunkZ,status:mapStatus,dimension:file.dimensionLabel,statusText:info.status || "Statusなし"});
+      try{collectRegionMarkers(nbtRoot,file.dimensionLabel,chunkX,chunkZ,result.markers);}
+      catch(markerError){result.markerErrors++;}
     } catch (error) {
       if (error instanceof UnsupportedCompressionError) {
         result.unsupportedCount++;
@@ -317,7 +420,36 @@ async function parseRegionFile(file) {
   return result;
 }
 
-async function renderAnalysis(results) {
+async function parsePoiFile(file) {
+  const result={path:file.path,name:file.name,dimensionLabel:file.dimensionLabel,markers:[],errors:[]};
+  const arrayBuffer=await file.entry.async("arraybuffer"),view=new DataView(arrayBuffer);
+  if(view.byteLength<8192){result.errors.push("ファイルがヘッダーより小さい");return result;}
+  const regionX=file.regionX,regionZ=file.regionZ;
+  if(regionX===null||regionZ===null){result.errors.push("ファイル名が r.X.Z.mca 形式ではない");return result;}
+  const dir=file.path.slice(0,file.path.lastIndexOf("/")+1);
+  for(const slot of getMcaEntries(view)){
+    try{
+      const {sectorOffset,sectorCount,localX,localZ}=slot;
+      if(sectorOffset<2||sectorCount<1)continue;
+      const position=sectorOffset*4096;
+      if(position+5>view.byteLength)throw new Error("チャンク位置がファイル範囲外です");
+      const length=view.getUint32(position,false);
+      if(length<1||length+4>sectorCount*4096||position+4+length>view.byteLength)throw new Error("チャンクデータの長さが不正です");
+      const compressionByte=view.getUint8(position+4),external=(compressionByte&0x80)!==0,compression=compressionByte&0x7f;
+      let compressed;
+      if(external){
+        const externalPath=`${dir}c.${regionX*32+localX}.${regionZ*32+localZ}.mcc`;
+        const externalEntry=currentZip.file(externalPath);if(!externalEntry)throw new Error(`外部チャンクファイルがありません: ${externalPath}`);
+        compressed=new Uint8Array(await externalEntry.async("arraybuffer"));
+      }else compressed=new Uint8Array(arrayBuffer,position+5,length-1);
+      const nbtBuffer=await decompressChunk(compressed,compression);
+      collectPoiMarkers(parseNbtRoot(nbtBuffer),file.dimensionLabel,result.markers);
+    }catch(error){result.errors.push(`slot ${slot.index}: ${error.message||error}`);}
+  }
+  return result;
+}
+
+async function renderAnalysis(results, poiResults = []) {
   const totals={chunks:0,full:0,incomplete:0,unknown:0,errors:0,unsupported:0};
   const statuses=new Map(), versions=new Map(), allErrors=[];
   for(const file of results){
@@ -340,8 +472,16 @@ async function renderAnalysis(results) {
   const versionText=[...versions.entries()].map(([v,n])=>`${v}（${n}チャンク）`).join('、')||'取得できませんでした';
   const reasons=new Map();for(const file of results)for(const [reason,count] of file.errorReasons||[])addCount(reasons,reason,count);
   const top=[...reasons.entries()].sort((a,b)=>b[1]-a[1]).slice(0,5).map(([r,n])=>`${r}（${n}件）`).join(' / ');
-  document.getElementById('analysisNote').textContent=`取得したDataVersion：${versionText}。生成完了はStatusが minecraft:full のものです。POIファイルのNBT解析は次の段階で行います。`+(top?`\nエラー内訳：${top}`:'');
-  document.getElementById('analysisSummary').classList.remove('hidden'); lastAnalysis=results; showChunkMap(results);
+  document.getElementById('analysisNote').textContent=`取得したDataVersion：${versionText}。生成完了はStatusが minecraft:full のものです。`+(top?`\nエラー内訳：${top}`:'');
+  const allDetected=[...results.flatMap(file=>file.markers||[]),...poiResults.flatMap(file=>file.markers||[])];
+  const uniqueDetected=new Map();
+  for(const marker of allDetected)uniqueDetected.set(`${marker.dimension}|${marker.type}|${marker.x}|${marker.y}|${marker.z}`,marker);
+  const markerCounts=new Map();
+  for(const marker of uniqueDetected.values())addCount(markerCounts,marker.type);
+  const markerSummary=Object.keys(MARKER_TYPES).map(type=>`${MARKER_TYPES[type].label} ${markerCounts.get(type)||0}件`).join(' / ');
+  const markerErrors=results.reduce((sum,file)=>sum+(file.markerErrors||0),0)+poiResults.reduce((sum,file)=>sum+(file.errors?.length||0),0);
+  document.getElementById('analysisNote').textContent += `\n検出地点：${markerSummary}。特殊ブロック解析エラー ${markerErrors} 件。`;
+  document.getElementById('analysisSummary').classList.remove('hidden'); lastAnalysis=results; lastAnalysis.poiResults=poiResults; showChunkMap(results,poiResults);
 }
 function downloadErrorCsv(){
   if(!lastAnalysis)return;const errors=lastAnalysis.flatMap(f=>f.errors||[]);if(!errors.length)return;
@@ -354,6 +494,7 @@ function downloadErrorCsv(){
 async function startAnalysis() {
   if (!currentZip || isAnalyzing) return;
   const regionFiles = discoveredFiles.filter(file=>file.kind==="region");
+  const poiFiles = discoveredFiles.filter(file=>file.kind==="poi");
   if (!regionFiles.length) { setStatus("解析できるregionファイルがありません。","error"); return; }
   isAnalyzing = true;
   analyzeButton.disabled = true;
@@ -390,7 +531,13 @@ async function startAnalysis() {
     await Promise.all(workers);
     progressLabel.textContent = "解析結果を画面に反映しています…";
     await yieldToBrowser();
-    await renderAnalysis(results);
+    const poiResults=[];
+    for(let i=0;i<poiFiles.length;i++){
+      progressLabel.textContent=`POI解析中：${i+1}/${poiFiles.length} (${poiFiles[i].name})`;
+      poiResults.push(await parsePoiFile(poiFiles[i]));
+      if(i%2===0)await yieldToBrowser();
+    }
+    await renderAnalysis(results,poiResults);
     const totals = results.reduce((a,r)=>({chunks:a.chunks+r.chunkCount,full:a.full+r.fullCount,errors:a.errors+r.errorCount+r.unsupportedCount}),{chunks:0,full:0,errors:0});
     setStatus(`チャンク解析が完了しました（最大${Math.min(4, Math.max(1, navigator.hardwareConcurrency ? Math.floor(navigator.hardwareConcurrency / 2) : 3))}ファイルを並列処理）。格納チャンク ${totals.chunks.toLocaleString("ja-JP")} 件、生成完了 ${totals.full.toLocaleString("ja-JP")} 件。${totals.errors ? `確認が必要なチャンクが ${totals.errors.toLocaleString("ja-JP")} 件あります。` : ""}`,"success");
     progressLabel.textContent = "解析完了";
@@ -414,6 +561,8 @@ const mapTooltip = document.getElementById("mapTooltip");
 const mapDimension = document.getElementById("mapDimension");
 let mapChunks = [];
 let mapChunksByDimension = new Map();
+let mapMarkersByDimension = new Map();
+let mapMarkersByChunk = new Map();
 let mapChunkLookup = new Map();
 let mapTilesByDimension = new Map();
 let mapView = {scale: 1, offsetX: 0, offsetY: 0}; // pixels per block
@@ -422,9 +571,7 @@ let mapPlot = {x: 58, y: 18, size: 300};
 let mapDragging = false;
 let mapLastPointer = null;
 let mapCssWidth = 0, mapCssHeight = 0;
-let mapDrawTimer = null;
-let mapRasterView = {scale: 1, offsetX: 0, offsetY: 0};
-let mapVisualTransform = {scale: 1, x: 0, y: 0};
+let mapDrawPending = false;
 
 const WORLD_BORDER_BLOCKS = 59999968;
 const WORLD_HALF_BLOCKS = WORLD_BORDER_BLOCKS / 2;
@@ -495,40 +642,12 @@ function lowerBoundNumber(values, target) {
   return low;
 }
 function scheduleMapDraw() {
-  // During interaction, transform the last completed raster instead of
-  // rebuilding every visible supertile on every pointer/wheel event.
-  applyMapVisualTransform();
-  if (mapDrawTimer !== null) clearTimeout(mapDrawTimer);
-  mapDrawTimer = setTimeout(() => {
-    mapDrawTimer = null;
+  if (mapDrawPending) return;
+  mapDrawPending = true;
+  requestAnimationFrame(() => {
+    mapDrawPending = false;
     drawChunkMap();
-  }, 120);
-}
-function applyMapVisualTransform() {
-  if (!mapCanvas || !mapCssWidth || !mapCssHeight) return;
-  const ratio = mapView.scale / mapRasterView.scale;
-  const cx = mapPlot.x + mapPlot.size / 2;
-  const cy = mapPlot.y + mapPlot.size / 2;
-  const x = cx * (1 - ratio) + mapView.offsetX - ratio * mapRasterView.offsetX;
-  const y = cy * (1 - ratio) + mapView.offsetY - ratio * mapRasterView.offsetY;
-  mapVisualTransform = {scale: ratio, x, y};
-  mapCanvas.style.transformOrigin = "0 0";
-  mapCanvas.style.transform = `translate(${x}px, ${y}px) scale(${ratio})`;
-}
-function flushMapDraw() {
-  if (mapDrawTimer !== null) {
-    clearTimeout(mapDrawTimer);
-    mapDrawTimer = null;
-  }
-  drawChunkMap();
-}
-function getMapCanvasLocalPoint(clientX, clientY) {
-  const rect = mapCanvas.getBoundingClientRect();
-  const visual = mapVisualTransform;
-  return {
-    x: (clientX - rect.left) / visual.scale,
-    y: (clientY - rect.top) / visual.scale
-  };
+  });
 }
 function updateMapPlot() {
   const margins = {left: 58, right: 66, top: 18, bottom: 54};
@@ -596,13 +715,33 @@ function niceTickStep(maxAbsBlock) {
   }
   return 10 * power;
 }
+function markerEnabled(type) {
+  const control=document.getElementById(`show-${type}`);
+  return !control||control.checked;
+}
+function drawMapMarkers(dimension) {
+  const markers=mapMarkersByDimension.get(dimension)||[];
+  for(const marker of markers){
+    if(!markerEnabled(marker.type))continue;
+    const screen=blockToScreen(marker.x+0.5,marker.z+0.5);
+    if(screen.x<mapPlot.x-10||screen.x>mapPlot.x+mapPlot.size+10||screen.y<mapPlot.y-10||screen.y>mapPlot.y+mapPlot.size+10)continue;
+    const style=MARKER_TYPES[marker.type];
+    mapCtx.save();mapCtx.translate(screen.x,screen.y);mapCtx.lineWidth=1.5;mapCtx.strokeStyle="#17211b";mapCtx.fillStyle=style.color;
+    if(style.shape==="diamond"){
+      mapCtx.beginPath();mapCtx.moveTo(0,-6);mapCtx.lineTo(6,0);mapCtx.lineTo(0,6);mapCtx.lineTo(-6,0);mapCtx.closePath();mapCtx.fill();mapCtx.stroke();
+    }else if(style.shape==="ring"){
+      mapCtx.beginPath();mapCtx.arc(0,0,5,0,Math.PI*2);mapCtx.fill();mapCtx.stroke();
+      mapCtx.fillStyle="#fff";mapCtx.beginPath();mapCtx.arc(0,0,2,0,Math.PI*2);mapCtx.fill();
+    }else if(style.shape==="square"){
+      mapCtx.fillRect(-5,-5,10,10);mapCtx.strokeRect(-5,-5,10,10);
+    }else{
+      mapCtx.beginPath();mapCtx.arc(0,0,5,0,Math.PI*2);mapCtx.fill();mapCtx.stroke();
+    }
+    mapCtx.restore();
+  }
+}
 function drawChunkMap() {
   if (!mapCtx || !mapCssWidth || !mapCssHeight) return;
-  // Commit the current logical view to the canvas bitmap and clear the
-  // temporary CSS transform used during interaction.
-  mapCanvas.style.transform = "none";
-  mapVisualTransform = {scale: 1, x: 0, y: 0};
-  mapRasterView = {...mapView};
   mapCtx.clearRect(0, 0, mapCssWidth, mapCssHeight);
   mapCtx.fillStyle = "#ffffff";
   mapCtx.fillRect(0, 0, mapCssWidth, mapCssHeight);
@@ -653,6 +792,7 @@ function drawChunkMap() {
       }
     }
   }
+  drawMapMarkers(mapDimension.value);
   mapCtx.restore();
 
   mapCtx.strokeStyle = "#202820";
@@ -692,11 +832,9 @@ function drawChunkMap() {
 }
 function setMapZoom(factor, clientX = null, clientY = null) {
   const before = mapView.scale;
-  const localPoint = clientX == null || clientY == null
-    ? {x: mapPlot.x + mapPlot.size / 2, y: mapPlot.y + mapPlot.size / 2}
-    : getMapCanvasLocalPoint(clientX, clientY);
-  const px = localPoint.x;
-  const py = localPoint.y;
+  const rect = mapCanvas.getBoundingClientRect();
+  const px = clientX == null ? mapPlot.x + mapPlot.size / 2 : clientX - rect.left;
+  const py = clientY == null ? mapPlot.y + mapPlot.size / 2 : clientY - rect.top;
   const cx = mapPlot.x + mapPlot.size / 2;
   const cy = mapPlot.y + mapPlot.size / 2;
   const worldX = (px - cx - mapView.offsetX) / before;
@@ -709,10 +847,23 @@ function setMapZoom(factor, clientX = null, clientY = null) {
   clampMapView();
   scheduleMapDraw();
 }
-function showChunkMap(results) {
+function showChunkMap(results, poiResults = []) {
   mapChunks = results.flatMap(result => result.mapChunks || []);
   mapChunksByDimension = new Map();
   mapChunkLookup = new Map();
+  mapMarkersByDimension = new Map();
+  mapMarkersByChunk = new Map();
+  const allMarkers=[...results.flatMap(result=>result.markers||[]),...poiResults.flatMap(result=>result.markers||[])];
+  const seenMarkers=new Set();
+  for(const marker of allMarkers){
+    const key=`${marker.dimension}|${marker.type}|${marker.x}|${marker.y}|${marker.z}`;
+    if(seenMarkers.has(key))continue;seenMarkers.add(key);
+    if(!mapMarkersByDimension.has(marker.dimension))mapMarkersByDimension.set(marker.dimension,[]);
+    mapMarkersByDimension.get(marker.dimension).push(marker);
+    const chunkKey=`${marker.dimension}|${Math.floor(marker.x/16)}|${Math.floor(marker.z/16)}`;
+    if(!mapMarkersByChunk.has(chunkKey))mapMarkersByChunk.set(chunkKey,[]);
+    mapMarkersByChunk.get(chunkKey).push(marker);
+  }
   for (const chunk of mapChunks) {
     if (!mapChunksByDimension.has(chunk.dimension)) mapChunksByDimension.set(chunk.dimension, []);
     mapChunksByDimension.get(chunk.dimension).push(chunk);
@@ -732,6 +883,7 @@ mapDimension.addEventListener("change", () => {
   mapTooltip.classList.add("hidden"); fitChunkMap();
 });
 document.getElementById("mapFit").addEventListener("click", fitChunkMap);
+for(const type of Object.keys(MARKER_TYPES)){document.getElementById(`show-${type}`)?.addEventListener("change",()=>drawChunkMap());}
 mapCanvas.addEventListener("wheel", event => {
   event.preventDefault(); setMapZoom(event.deltaY < 0 ? 1.18 : 1 / 1.18, event.clientX, event.clientY);
 }, {passive: false});
@@ -746,13 +898,7 @@ mapCanvas.addEventListener("pointermove", event => {
     mapView.offsetX += event.clientX - mapLastPointer.x;
     mapView.offsetY += event.clientY - mapLastPointer.y;
     mapLastPointer = {x: event.clientX, y: event.clientY};
-    clampMapView(); scheduleMapDraw();
-    mapTooltip.classList.add("hidden");
-    return;
-  }
-  if (mapVisualTransform.scale !== 1 || mapVisualTransform.x !== 0 || mapVisualTransform.y !== 0) {
-    mapTooltip.classList.add("hidden");
-    return;
+    clampMapView(); scheduleMapDraw(); return;
   }
   const selectedDimension = mapDimension.value;
   if (!selectedDimension) { mapTooltip.classList.add("hidden"); return; }
@@ -768,18 +914,19 @@ mapCanvas.addEventListener("pointermove", event => {
   const chunkX = Math.floor(blockX / 16), chunkZ = Math.floor(blockZ / 16);
   const chunk = mapChunkLookup.get(`${selectedDimension}|${chunkX}|${chunkZ}`);
   const statusLabel = !chunk ? "未生成" : chunk.status === "full" ? "生成完了" : chunk.status === "unknown" ? "Status不明" : "未生成";
-  mapTooltip.textContent = `${selectedDimension} / X: ${chunkX * 16}, Z: ${chunkZ * 16} / ${statusLabel}`;
+  const markerList=(mapMarkersByChunk.get(`${selectedDimension}|${chunkX}|${chunkZ}`)||[]).filter(marker=>markerEnabled(marker.type));
+  const markerText=markerList.slice(0,8).map(marker=>`${MARKER_TYPES[marker.type].label}：X ${marker.x}, Y ${marker.y}, Z ${marker.z}`).join("\n");
+  const moreMarkerText=markerList.length>8?`\nほか ${markerList.length-8} 件`:"";
+  mapTooltip.textContent = `${selectedDimension} / X: ${chunkX * 16}, Z: ${chunkZ * 16} / ${statusLabel}`+(markerText?`\n${markerText}${moreMarkerText}`:"");
   mapTooltip.style.left = `${Math.max(8, Math.min(localX + 14, rect.width - 280))}px`;
   mapTooltip.style.top = `${Math.max(8, localY + 14)}px`;
   mapTooltip.classList.remove("hidden");
 });
 mapCanvas.addEventListener("pointerup", () => {
   mapDragging = false; mapLastPointer = null; mapCanvas.classList.remove("dragging");
-  flushMapDraw();
 });
 mapCanvas.addEventListener("pointercancel", () => {
   mapDragging = false; mapLastPointer = null; mapCanvas.classList.remove("dragging");
-  flushMapDraw();
 });
 mapCanvas.addEventListener("pointerleave", () => { if (!mapDragging) mapTooltip.classList.add("hidden"); });
 window.addEventListener("resize", () => {
@@ -800,7 +947,7 @@ async function handleZipSelection() {
     discoveredFiles=entries.map(classifyEntry).filter(Boolean);
     selectedWorldName=file.name.replace(/\.zip$/i,"");
     lastAnalysis=null;
-    mapChunks=[]; mapChunkLookup.clear(); mapTilesByDimension.clear(); mapChunksByDimension.clear(); document.getElementById("mapPanel").classList.add("hidden");
+    mapChunks=[]; mapChunkLookup.clear(); mapTilesByDimension.clear(); mapChunksByDimension.clear(); mapMarkersByDimension.clear(); mapMarkersByChunk.clear(); document.getElementById("mapPanel").classList.add("hidden");
     document.getElementById("analysisSummary").classList.add("hidden");
     document.getElementById("analysisProgressWrap").classList.add("hidden");
     document.getElementById("analysisProgress").value=0;
