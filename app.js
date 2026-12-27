@@ -242,14 +242,47 @@ function readChunkNbtInfo(root) {
   };
 }
 const MARKER_TYPES = {
-  nether_portal:{label:"ネザーポータル",color:"#a855f7",shape:"diamond"},
-  end_portal:{label:"エンドポータル",color:"#263238",shape:"ring"},
-  beacon:{label:"ビーコン",color:"#06b6d4",shape:"square"},
-  lodestone:{label:"ロードストーン",color:"#d97706",shape:"circle"}
+  nether_portal:{label:"ネザーポータル",color:"#a855f7",image:"assets/nether_portal.webp"},
+  end_portal:{label:"エンドポータル",color:"#263238",image:"assets/end_portal.png"},
+  beacon:{label:"ビーコン",color:"#06b6d4",image:"assets/beacon.png"},
+  lodestone:{label:"ロードストーン",color:"#d97706",image:"assets/lodestone.png"}
 };
 function addMarker(target, dimension, type, x, y, z) {
   if(!MARKER_TYPES[type]||![x,y,z].every(Number.isFinite))return;
   target.push({dimension,type,x:Math.trunc(x),y:Math.trunc(y),z:Math.trunc(z)});
+}
+const markerImages = Object.fromEntries(Object.entries(MARKER_TYPES).map(([type, style]) => {
+  const image = new Image(); image.onload = () => { if (typeof scheduleMapDraw === "function") scheduleMapDraw(); }; image.src = style.image; return [type, image];
+}));
+// Face-connected portal blocks are represented by one marker per connected structure.
+function collapseAdjacentPortalMarkers(markers) {
+  const output = [], groups = new Map();
+  for (const marker of markers) {
+    if (marker.type !== "nether_portal" && marker.type !== "end_portal") { output.push(marker); continue; }
+    const groupKey = `${marker.dimension}|${marker.type}`;
+    if (!groups.has(groupKey)) groups.set(groupKey, []);
+    groups.get(groupKey).push(marker);
+  }
+  for (const group of groups.values()) {
+    const byPos = new Map(group.map(m => [`${m.x},${m.y},${m.z}`, m]));
+    const visited = new Set();
+    for (const marker of group) {
+      const start = `${marker.x},${marker.y},${marker.z}`;
+      if (visited.has(start)) continue;
+      visited.add(start);
+      const queue = [marker]; let representative = marker;
+      for (let q = 0; q < queue.length; q++) {
+        const current = queue[q];
+        if (current.y < representative.y || (current.y === representative.y && (current.x < representative.x || (current.x === representative.x && current.z < representative.z)))) representative = current;
+        for (const [dx,dy,dz] of [[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]]) {
+          const key = `${current.x+dx},${current.y+dy},${current.z+dz}`;
+          if (!visited.has(key) && byPos.has(key)) { visited.add(key); queue.push(byPos.get(key)); }
+        }
+      }
+      output.push(representative);
+    }
+  }
+  return output;
 }
 function collectRegionMarkers(root, dimension, chunkX, chunkZ, target) {
   const data=root.Level||root;
@@ -476,8 +509,9 @@ async function renderAnalysis(results, poiResults = []) {
   const allDetected=[...results.flatMap(file=>file.markers||[]),...poiResults.flatMap(file=>file.markers||[])];
   const uniqueDetected=new Map();
   for(const marker of allDetected)uniqueDetected.set(`${marker.dimension}|${marker.type}|${marker.x}|${marker.y}|${marker.z}`,marker);
+  const collapsedDetected=collapseAdjacentPortalMarkers([...uniqueDetected.values()]);
   const markerCounts=new Map();
-  for(const marker of uniqueDetected.values())addCount(markerCounts,marker.type);
+  for(const marker of collapsedDetected)addCount(markerCounts,marker.type);
   const markerSummary=Object.keys(MARKER_TYPES).map(type=>`${MARKER_TYPES[type].label} ${markerCounts.get(type)||0}件`).join(' / ');
   const markerErrors=results.reduce((sum,file)=>sum+(file.markerErrors||0),0)+poiResults.reduce((sum,file)=>sum+(file.errors?.length||0),0);
   document.getElementById('analysisNote').textContent += `\n検出地点：${markerSummary}。特殊ブロック解析エラー ${markerErrors} 件。`;
@@ -724,22 +758,36 @@ function drawMapMarkers(dimension) {
   for(const marker of markers){
     if(!markerEnabled(marker.type))continue;
     const screen=blockToScreen(marker.x+0.5,marker.z+0.5);
-    if(screen.x<mapPlot.x-10||screen.x>mapPlot.x+mapPlot.size+10||screen.y<mapPlot.y-10||screen.y>mapPlot.y+mapPlot.size+10)continue;
-    const style=MARKER_TYPES[marker.type];
-    mapCtx.save();mapCtx.translate(screen.x,screen.y);mapCtx.lineWidth=1.5;mapCtx.strokeStyle="#17211b";mapCtx.fillStyle=style.color;
-    if(style.shape==="diamond"){
-      mapCtx.beginPath();mapCtx.moveTo(0,-6);mapCtx.lineTo(6,0);mapCtx.lineTo(0,6);mapCtx.lineTo(-6,0);mapCtx.closePath();mapCtx.fill();mapCtx.stroke();
-    }else if(style.shape==="ring"){
-      mapCtx.beginPath();mapCtx.arc(0,0,5,0,Math.PI*2);mapCtx.fill();mapCtx.stroke();
-      mapCtx.fillStyle="#fff";mapCtx.beginPath();mapCtx.arc(0,0,2,0,Math.PI*2);mapCtx.fill();
-    }else if(style.shape==="square"){
-      mapCtx.fillRect(-5,-5,10,10);mapCtx.strokeRect(-5,-5,10,10);
+    if(screen.x<mapPlot.x-14||screen.x>mapPlot.x+mapPlot.size+14||screen.y<mapPlot.y-14||screen.y>mapPlot.y+mapPlot.size+14)continue;
+    const style=MARKER_TYPES[marker.type], icon=markerImages[marker.type];
+    mapCtx.save();
+    // Fixed CSS-pixel icon size: zooming the map never shrinks the marker or its hit area.
+    mapCtx.shadowColor="rgba(0,0,0,.55)"; mapCtx.shadowBlur=3; mapCtx.shadowOffsetX=0; mapCtx.shadowOffsetY=1;
+    if(icon?.complete && icon.naturalWidth){
+      mapCtx.drawImage(icon,screen.x-10,screen.y-10,20,20);
     }else{
-      mapCtx.beginPath();mapCtx.arc(0,0,5,0,Math.PI*2);mapCtx.fill();mapCtx.stroke();
+      mapCtx.fillStyle=style.color;mapCtx.strokeStyle="#fff";mapCtx.lineWidth=2;
+      mapCtx.beginPath();mapCtx.arc(screen.x,screen.y,8,0,Math.PI*2);mapCtx.fill();mapCtx.stroke();
     }
     mapCtx.restore();
   }
 }
+function findMarkerAtPointer(dimension, x, y) {
+  const chunkX=Math.floor((((x-(mapPlot.x+mapPlot.size/2+mapView.offsetX))/mapView.scale))/16);
+  const chunkZ=Math.floor((-(y-(mapPlot.y+mapPlot.size/2+mapView.offsetY))/mapView.scale)/16);
+  let nearest=null, nearestDistance=Infinity;
+  for(let dz=-1;dz<=1;dz++)for(let dx=-1;dx<=1;dx++){
+    const list=mapMarkersByChunk.get(`${dimension}|${chunkX+dx}|${chunkZ+dz}`)||[];
+    for(const marker of list){
+      if(!markerEnabled(marker.type))continue;
+      const point=blockToScreen(marker.x+0.5,marker.z+0.5);
+      const distance=Math.hypot(point.x-x,point.y-y);
+      if(distance<=14 && distance<nearestDistance){nearest=marker;nearestDistance=distance;}
+    }
+  }
+  return nearest;
+}
+
 function drawChunkMap() {
   if (!mapCtx || !mapCssWidth || !mapCssHeight) return;
   mapCtx.clearRect(0, 0, mapCssWidth, mapCssHeight);
@@ -853,7 +901,7 @@ function showChunkMap(results, poiResults = []) {
   mapChunkLookup = new Map();
   mapMarkersByDimension = new Map();
   mapMarkersByChunk = new Map();
-  const allMarkers=[...results.flatMap(result=>result.markers||[]),...poiResults.flatMap(result=>result.markers||[])];
+  const allMarkers=collapseAdjacentPortalMarkers([...results.flatMap(result=>result.markers||[]),...poiResults.flatMap(result=>result.markers||[])]);
   const seenMarkers=new Set();
   for(const marker of allMarkers){
     const key=`${marker.dimension}|${marker.type}|${marker.x}|${marker.y}|${marker.z}`;
@@ -912,11 +960,12 @@ mapCanvas.addEventListener("pointermove", event => {
   const blockX = Math.floor(((localX - centerX) / mapView.scale) / 16) * 16;
   const blockZ = Math.floor((-(localY - centerY) / mapView.scale) / 16) * 16;
   const chunkX = Math.floor(blockX / 16), chunkZ = Math.floor(blockZ / 16);
+  const hoveredMarker=findMarkerAtPointer(selectedDimension,localX,localY);
   const chunk = mapChunkLookup.get(`${selectedDimension}|${chunkX}|${chunkZ}`);
   const statusLabel = !chunk ? "未生成" : chunk.status === "full" ? "生成完了" : chunk.status === "unknown" ? "Status不明" : "未生成";
   const markerList=(mapMarkersByChunk.get(`${selectedDimension}|${chunkX}|${chunkZ}`)||[]).filter(marker=>markerEnabled(marker.type));
-  const markerText=markerList.slice(0,8).map(marker=>`${MARKER_TYPES[marker.type].label}：X ${marker.x}, Y ${marker.y}, Z ${marker.z}`).join("\n");
-  const moreMarkerText=markerList.length>8?`\nほか ${markerList.length-8} 件`:"";
+  const markerText=hoveredMarker ? `${MARKER_TYPES[hoveredMarker.type].label}：X ${hoveredMarker.x}, Y ${hoveredMarker.y}, Z ${hoveredMarker.z}` : markerList.slice(0,8).map(marker=>`${MARKER_TYPES[marker.type].label}：X ${marker.x}, Y ${marker.y}, Z ${marker.z}`).join("\n");
+  const moreMarkerText=!hoveredMarker&&markerList.length>8?`\nほか ${markerList.length-8} 件`:"";
   mapTooltip.textContent = `${selectedDimension} / X: ${chunkX * 16}, Z: ${chunkZ * 16} / ${statusLabel}`+(markerText?`\n${markerText}${moreMarkerText}`:"");
   mapTooltip.style.left = `${Math.max(8, Math.min(localX + 14, rect.width - 280))}px`;
   mapTooltip.style.top = `${Math.max(8, localY + 14)}px`;
