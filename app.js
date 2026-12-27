@@ -422,7 +422,9 @@ let mapPlot = {x: 58, y: 18, size: 300};
 let mapDragging = false;
 let mapLastPointer = null;
 let mapCssWidth = 0, mapCssHeight = 0;
-let mapDrawPending = false;
+let mapDrawTimer = null;
+let mapRasterView = {scale: 1, offsetX: 0, offsetY: 0};
+let mapVisualTransform = {scale: 1, x: 0, y: 0};
 
 const WORLD_BORDER_BLOCKS = 59999968;
 const WORLD_HALF_BLOCKS = WORLD_BORDER_BLOCKS / 2;
@@ -493,12 +495,40 @@ function lowerBoundNumber(values, target) {
   return low;
 }
 function scheduleMapDraw() {
-  if (mapDrawPending) return;
-  mapDrawPending = true;
-  requestAnimationFrame(() => {
-    mapDrawPending = false;
+  // During interaction, transform the last completed raster instead of
+  // rebuilding every visible supertile on every pointer/wheel event.
+  applyMapVisualTransform();
+  if (mapDrawTimer !== null) clearTimeout(mapDrawTimer);
+  mapDrawTimer = setTimeout(() => {
+    mapDrawTimer = null;
     drawChunkMap();
-  });
+  }, 120);
+}
+function applyMapVisualTransform() {
+  if (!mapCanvas || !mapCssWidth || !mapCssHeight) return;
+  const ratio = mapView.scale / mapRasterView.scale;
+  const cx = mapPlot.x + mapPlot.size / 2;
+  const cy = mapPlot.y + mapPlot.size / 2;
+  const x = cx * (1 - ratio) + mapView.offsetX - ratio * mapRasterView.offsetX;
+  const y = cy * (1 - ratio) + mapView.offsetY - ratio * mapRasterView.offsetY;
+  mapVisualTransform = {scale: ratio, x, y};
+  mapCanvas.style.transformOrigin = "0 0";
+  mapCanvas.style.transform = `translate(${x}px, ${y}px) scale(${ratio})`;
+}
+function flushMapDraw() {
+  if (mapDrawTimer !== null) {
+    clearTimeout(mapDrawTimer);
+    mapDrawTimer = null;
+  }
+  drawChunkMap();
+}
+function getMapCanvasLocalPoint(clientX, clientY) {
+  const rect = mapCanvas.getBoundingClientRect();
+  const visual = mapVisualTransform;
+  return {
+    x: (clientX - rect.left) / visual.scale,
+    y: (clientY - rect.top) / visual.scale
+  };
 }
 function updateMapPlot() {
   const margins = {left: 58, right: 66, top: 18, bottom: 54};
@@ -568,6 +598,11 @@ function niceTickStep(maxAbsBlock) {
 }
 function drawChunkMap() {
   if (!mapCtx || !mapCssWidth || !mapCssHeight) return;
+  // Commit the current logical view to the canvas bitmap and clear the
+  // temporary CSS transform used during interaction.
+  mapCanvas.style.transform = "none";
+  mapVisualTransform = {scale: 1, x: 0, y: 0};
+  mapRasterView = {...mapView};
   mapCtx.clearRect(0, 0, mapCssWidth, mapCssHeight);
   mapCtx.fillStyle = "#ffffff";
   mapCtx.fillRect(0, 0, mapCssWidth, mapCssHeight);
@@ -657,9 +692,11 @@ function drawChunkMap() {
 }
 function setMapZoom(factor, clientX = null, clientY = null) {
   const before = mapView.scale;
-  const rect = mapCanvas.getBoundingClientRect();
-  const px = clientX == null ? mapPlot.x + mapPlot.size / 2 : clientX - rect.left;
-  const py = clientY == null ? mapPlot.y + mapPlot.size / 2 : clientY - rect.top;
+  const localPoint = clientX == null || clientY == null
+    ? {x: mapPlot.x + mapPlot.size / 2, y: mapPlot.y + mapPlot.size / 2}
+    : getMapCanvasLocalPoint(clientX, clientY);
+  const px = localPoint.x;
+  const py = localPoint.y;
   const cx = mapPlot.x + mapPlot.size / 2;
   const cy = mapPlot.y + mapPlot.size / 2;
   const worldX = (px - cx - mapView.offsetX) / before;
@@ -709,7 +746,13 @@ mapCanvas.addEventListener("pointermove", event => {
     mapView.offsetX += event.clientX - mapLastPointer.x;
     mapView.offsetY += event.clientY - mapLastPointer.y;
     mapLastPointer = {x: event.clientX, y: event.clientY};
-    clampMapView(); scheduleMapDraw(); return;
+    clampMapView(); scheduleMapDraw();
+    mapTooltip.classList.add("hidden");
+    return;
+  }
+  if (mapVisualTransform.scale !== 1 || mapVisualTransform.x !== 0 || mapVisualTransform.y !== 0) {
+    mapTooltip.classList.add("hidden");
+    return;
   }
   const selectedDimension = mapDimension.value;
   if (!selectedDimension) { mapTooltip.classList.add("hidden"); return; }
@@ -732,9 +775,11 @@ mapCanvas.addEventListener("pointermove", event => {
 });
 mapCanvas.addEventListener("pointerup", () => {
   mapDragging = false; mapLastPointer = null; mapCanvas.classList.remove("dragging");
+  flushMapDraw();
 });
 mapCanvas.addEventListener("pointercancel", () => {
   mapDragging = false; mapLastPointer = null; mapCanvas.classList.remove("dragging");
+  flushMapDraw();
 });
 mapCanvas.addEventListener("pointerleave", () => { if (!mapDragging) mapTooltip.classList.add("hidden"); });
 window.addEventListener("resize", () => {
