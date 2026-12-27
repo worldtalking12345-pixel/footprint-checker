@@ -441,25 +441,44 @@ function calculateMapRadius(chunks) {
 function buildDimensionTileCache() {
   mapTilesByDimension = new Map();
   for (const [dimension, chunks] of mapChunksByDimension) {
-    const tiles = new Map();
+    // Sparse spatial index: X columns -> sorted Z rows -> raster tile.
+    // This avoids scanning every region tile on every animation frame.
+    const columns = new Map();
     for (const chunk of chunks) {
       if (chunk.status !== "full" && chunk.status !== "unknown") continue;
       const rx = Math.floor(chunk.x / 32), rz = Math.floor(chunk.z / 32);
-      const key = `${rx},${rz}`;
-      let tile = tiles.get(key);
+      let rows = columns.get(rx);
+      if (!rows) columns.set(rx, rows = new Map());
+      let tile = rows.get(rz);
       if (!tile) {
         const canvas = document.createElement("canvas");
         canvas.width = 32; canvas.height = 32;
         tile = {canvas, ctx: canvas.getContext("2d"), rx, rz};
-        tiles.set(key, tile);
+        rows.set(rz, tile);
       }
       const localX = ((chunk.x % 32) + 32) % 32;
       const localZ = ((chunk.z % 32) + 32) % 32;
       tile.ctx.fillStyle = chunk.status === "full" ? "#08cf4b" : "#f59e0b";
       tile.ctx.fillRect(localX, 31 - localZ, 1, 1);
     }
-    mapTilesByDimension.set(dimension, [...tiles.values()]);
+    const rowsByX = new Map();
+    for (const [rx, rows] of columns) {
+      rowsByX.set(rx, { rzValues: [...rows.keys()].sort((a, b) => a - b), tiles: rows });
+    }
+    mapTilesByDimension.set(dimension, {
+      rxValues: [...columns.keys()].sort((a, b) => a - b),
+      rowsByX
+    });
   }
+}
+function lowerBoundNumber(values, target) {
+  let low = 0, high = values.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (values[mid] < target) low = mid + 1;
+    else high = mid;
+  }
+  return low;
 }
 function scheduleMapDraw() {
   if (mapDrawPending) return;
@@ -555,15 +574,36 @@ function drawChunkMap() {
   mapCtx.fillStyle = "#bdbdbd";
   mapCtx.fillRect(worldTopLeft.x, worldTopLeft.y, worldSize, worldSize);
 
-  // Cached 32x32-pixel region tiles avoid scanning every chunk on each pan/zoom frame.
-  const tiles = mapTilesByDimension.get(mapDimension.value) || [];
-  const tileSize = 512 * mapView.scale;
-  for (const tile of tiles) {
-    const p = blockToScreen(tile.rx * 512, tile.rz * 512);
-    if (p.x + tileSize < plot.x || p.x > plot.x + plot.size ||
-        p.y > plot.y + plot.size || p.y - tileSize < plot.y) continue;
+  // Resolve only tiles intersecting the visible world rectangle. The index is
+  // sparse and sorted, so distant regions are not visited during pan/zoom.
+  const tileIndex = mapTilesByDimension.get(mapDimension.value);
+  if (tileIndex) {
+    const scale = mapView.scale;
+    const worldLeft = (plot.x - centerX) / scale;
+    const worldRight = (plot.x + plot.size - centerX) / scale;
+    const worldBottom = -(plot.y + plot.size - centerY) / scale;
+    const worldTop = -(plot.y - centerY) / scale;
+    const minRx = Math.floor(worldLeft / 512);
+    const maxRx = Math.floor(worldRight / 512);
+    const minRz = Math.floor(worldBottom / 512);
+    const maxRz = Math.floor(worldTop / 512);
+    const firstX = lowerBoundNumber(tileIndex.rxValues, minRx);
     mapCtx.imageSmoothingEnabled = false;
-    mapCtx.drawImage(tile.canvas, p.x, p.y - tileSize, tileSize, tileSize);
+    for (let xi = firstX; xi < tileIndex.rxValues.length; xi++) {
+      const rx = tileIndex.rxValues[xi];
+      if (rx > maxRx) break;
+      const column = tileIndex.rowsByX.get(rx);
+      const firstZ = lowerBoundNumber(column.rzValues, minRz);
+      for (let zi = firstZ; zi < column.rzValues.length; zi++) {
+        const rz = column.rzValues[zi];
+        if (rz > maxRz) break;
+        const tile = column.tiles.get(rz);
+        // Canvas Y grows downward; the tile's top edge is at the high-Z edge.
+        const topLeft = blockToScreen(rx * 512, (rz + 1) * 512);
+        const tileSize = 512 * scale;
+        mapCtx.drawImage(tile.canvas, topLeft.x, topLeft.y, tileSize, tileSize);
+      }
+    }
   }
   mapCtx.restore();
 
